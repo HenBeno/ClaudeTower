@@ -1,33 +1,40 @@
 import { h } from './dom.js';
 import { icon } from './icons.js';
+import { localizeCommand, localizeRisk } from './command-text.js';
+import { t } from './i18n.js';
 
 // Approval UI for sessions started from the widget. Drafts live in `drafts` so a
 // re-render (every snapshot) never loses what the user already picked or typed.
 
 const OTHER = '__other__';
 
-function toggle(drafts, request, question, label, multi, rerender) {
-  const current = drafts.get(request.id) ?? {};
-  const prev = current[question] ?? [];
-  const next = multi ? (prev.includes(label) ? prev.filter((l) => l !== label) : [...prev, label]) : [label];
-  drafts.set(request.id, { ...current, [question]: next });
-  rerender();
-}
-
-function questionBlock(q, request, drafts, rerender) {
+function questionBlock(q, request, drafts, rerender, onDecide) {
   const draft = drafts.get(request.id) ?? {};
   const picked = draft[q.question] ?? [];
   const custom = draft[`${OTHER}${q.question}`] ?? '';
+  const pick = (label) => {
+    const multi = q.multiSelect === true;
+    const current = drafts.get(request.id) ?? {};
+    const prev = current[q.question] ?? [];
+    const next = multi ? (prev.includes(label) ? prev.filter((l) => l !== label) : [...prev, label]) : [label];
+    drafts.set(request.id, { ...current, [q.question]: next });
+    // One choice sends immediately. Waiting for "Send answer" is what left the question open in Claude.
+    if (!multi) {
+      const answers = collectAnswers(request, drafts);
+      if (answers) onDecide(request, { behavior: 'answer', answers });
+    }
+    rerender();
+  };
   return h('div', { class: 'question' },
     q.header ? h('div', { class: 'q-header', dir: 'auto' }, q.header) : null,
     h('div', { class: 'action', dir: 'auto' }, q.question),
-    q.multiSelect ? h('div', { class: 'q-hint' }, 'Pick one or more') : null,
+    q.multiSelect ? h('div', { class: 'q-hint' }, t('pickMore')) : null,
     h('div', { class: 'q-options' }, q.options.map((o) =>
       h('button', { class: `opt${picked.includes(o.label) ? ' picked' : ''}`, 'aria-pressed': picked.includes(o.label), dir: 'auto',
-        onclick: (e) => { e.stopPropagation(); toggle(drafts, request, q.question, o.label, q.multiSelect, rerender); } },
+        onclick: (e) => { e.stopPropagation(); pick(o.label); } },
         h('span', { class: 'opt-label' }, o.label),
-        o.description ? h('span', { class: 'opt-desc' }, o.description) : null))),
-    h('input', { class: 'other', type: 'text', placeholder: 'Or type your own answer', value: custom, dir: 'auto', 'data-key': `${request.id}:${q.question}`,
+        o.description ? h('span', { class: 'opt-desc', dir: 'auto' }, o.description) : null))),
+    h('input', { class: 'other', type: 'text', placeholder: t('ownAnswer'), value: custom, dir: 'auto', 'data-key': `${request.id}:${q.question}`,
       onclick: (e) => e.stopPropagation(),
       oninput: (e) => drafts.set(request.id, { ...(drafts.get(request.id) ?? {}), [`${OTHER}${q.question}`]: e.target.value }) }));
 }
@@ -57,26 +64,26 @@ export function formatRemaining(ms) {
 /** Text for the countdown; the page refreshes it in place every second (see refreshCountdowns). */
 export function countdownText(expiresAt, now = Date.now()) {
   const left = expiresAt - now;
-  return left > 0 ? formatRemaining(left) : 'Moved to Claude Code';
+  return left > 0 ? formatRemaining(left) : t('moved');
 }
 
 export function refreshCountdowns(root = document, now = Date.now()) {
   for (const el of root.querySelectorAll('[data-expires]')) el.textContent = countdownText(Number(el.getAttribute('data-expires')), now);
 }
 
-const COUNTDOWN_TIP = "Time left to answer here. After that, Claude Code asks you in its own window.";
+const countdownTip = () => t('countdownTip');
 
 function countdown(request) {
   if (!request.expiresAt) return null;
-  return h('span', { class: 'countdown', title: COUNTDOWN_TIP },
+  return h('span', { class: 'countdown', title: countdownTip() },
     icon('clock', 13), h('span', { 'data-expires': request.expiresAt }, countdownText(request.expiresAt)));
 }
 
 /** What the request does. Older collectors send no `command`: fall back to the summary. */
 export function commandOf(request) {
-  if (request.command) return request.command;
+  if (request.command) return localizeCommand(request.command);
   const question = request.kind === 'question';
-  return { kind: question ? 'question' : 'tool', label: question ? 'Question' : request.toolName, tone: request.risk ? 'danger' : 'normal', action: request.summary, allowLabel: 'Allow' };
+  return localizeCommand({ kind: question ? 'question' : 'tool', label: question ? t('question') : request.toolName, tone: request.risk ? 'danger' : 'normal', action: request.summary, allowLabel: t('allow') });
 }
 
 export function badge(cmd) {
@@ -84,7 +91,7 @@ export function badge(cmd) {
 }
 
 function riskLine(request) {
-  return request.risk ? h('div', { class: 'risk', role: 'alert' }, icon('alert', 14), h('span', {}, request.risk.reason)) : null;
+  return request.risk ? h('div', { class: 'risk', role: 'alert' }, icon('alert', 14), h('span', {}, localizeRisk(request.risk.reason))) : null;
 }
 
 const LONG_COMMAND = 140;
@@ -96,7 +103,7 @@ function commandBlock(request, { expanded, rerender }) {
   const open = expanded.has(request.id);
   return h('div', { class: 'cmd-wrap' },
     h('pre', { class: `cmd${long && !open ? ' folded' : ''}`, dir: 'ltr' }, h('span', { class: 'prompt' }, '$ '), request.detail),
-    long ? h('button', { class: 'link', onclick: (e) => { e.stopPropagation(); open ? expanded.delete(request.id) : expanded.add(request.id); rerender(); } }, open ? 'Show less' : 'Show full command') : null);
+    long ? h('button', { class: 'link', onclick: (e) => { e.stopPropagation(); open ? expanded.delete(request.id) : expanded.add(request.id); rerender(); } }, open ? t('showLess') : t('showCommand')) : null);
 }
 
 const DIFF_FOLDED_LINES = 8;
@@ -112,10 +119,10 @@ function diffBlock(request, { expanded, rerender }) {
   const toggle = (e) => { e.stopPropagation(); open ? expanded.delete(key) : expanded.add(key); rerender(); };
   return h('div', { class: 'cmd-wrap' },
     h('div', { class: 'diff-head' },
-      diff.path ? h('span', { class: 'diff-path', dir: 'ltr', title: diff.path }, diff.path.split('/').pop()) : null,
+      diff.path ? h('span', { class: 'diff-path', dir: 'ltr', title: diff.path }, diff.path.split(/[\\/]/).filter(Boolean).pop() ?? diff.path) : null,
       h('span', { class: 'diff-add' }, `+${diff.added}`), h('span', { class: 'diff-del' }, `-${diff.removed}`)),
     h('pre', { class: 'diff', dir: 'ltr' }, shown.map((l) => h('span', { class: `dl dl-${l.op}` }, `${DIFF_SIGN[l.op]} ${l.text}`))),
-    long ? h('button', { class: 'link', onclick: toggle }, open ? 'Show less' : diff.truncated ? 'Show more (preview is cut)' : 'Show the whole change') : null);
+    long ? h('button', { class: 'link', onclick: toggle }, open ? t('showLess') : diff.truncated ? t('showCut') : t('showChange')) : null);
 }
 
 const hint = (isTop, key) => (isTop ? h('kbd', {}, key) : null);
@@ -144,8 +151,8 @@ function permissionBlock(request, ctx, isTop) {
     request.diff?.lines?.length ? diffBlock(request, ctx) : commandBlock(request, ctx),
     h('div', { class: 'approval-actions' },
       h('button', { class: `primary tone-${cmd.tone}${armed ? ' armed' : ''}`, onclick: stop(() => pressAllow(request, ctx)) },
-        armed ? 'Click again to confirm' : cmd.allowLabel, hint(isTop, 'Y')),
-      h('button', { class: 'secondary', onclick: stop(() => ctx.onDecide(request, { behavior: 'deny' })) }, 'Deny', hint(isTop, 'N'))));
+        armed ? t('confirm') : cmd.allowLabel, hint(isTop, 'Y')),
+      h('button', { class: 'secondary', onclick: stop(() => ctx.onDecide(request, { behavior: 'deny' })) }, t('deny'), hint(isTop, 'N'))));
 }
 
 export function approvalBlock(request, ctx) {
@@ -156,17 +163,17 @@ export function approvalBlock(request, ctx) {
   const answers = collectAnswers(request, drafts);
   return h('div', { class: 'approval tone-ask' },
     h('div', { class: 'approval-head' }, badge(commandOf(request)), countdown(request)),
-    (request.questions ?? []).map((q) => questionBlock(q, request, drafts, rerender)),
+    (request.questions ?? []).map((q) => questionBlock(q, request, drafts, rerender, onDecide)),
     h('div', { class: 'approval-actions' },
-      h('button', { class: 'primary tone-ask', disabled: answers ? undefined : true, title: answers ? undefined : 'Pick an answer first',
-        onclick: stop(() => answers && onDecide(request, { behavior: 'answer', answers })) }, 'Send answer'),
-      h('button', { class: 'secondary', onclick: stop(() => onDecide(request, { behavior: 'deny', message: 'The user declined to answer' })) }, 'Skip')));
+      h('button', { class: 'primary tone-ask', disabled: answers ? undefined : true, title: answers ? undefined : t('ownAnswer'),
+        onclick: stop(() => answers && onDecide(request, { behavior: 'answer', answers })) }, t('send')),
+      h('button', { class: 'secondary', onclick: stop(() => onDecide(request, { behavior: 'deny', message: 'The user declined to answer' })) }, t('skip'))));
 }
 
 export function runBanner(run, { onStop, onDismiss }) {
-  const text = run.status === 'failed' ? `Failed: ${run.title}${run.error ? ` (${run.error})` : ''}` : `Starting: ${run.title}`;
-  return h('div', { class: `run-banner ${run.status}` }, h('span', {}, text),
-    run.status === 'failed' ? h('button', { onclick: () => onDismiss(run.id) }, 'Dismiss') : h('button', { onclick: () => onStop(run.id) }, 'Stop'));
+  const text = run.status === 'failed' ? `${t('failedPrefix')}: ${run.title}${run.error ? ` (${run.error})` : ''}` : `${t('starting')}: ${run.title}`;
+  return h('div', { class: `run-banner ${run.status}` }, h('span', { dir: 'auto' }, text),
+    run.status === 'failed' ? h('button', { onclick: () => onDismiss(run.id) }, t('dismiss')) : h('button', { onclick: () => onStop(run.id) }, t('stop')));
 }
 
 /** Reply box for a session started from the widget: send a follow-up, or end the session. */
@@ -176,12 +183,12 @@ export function runControls(run, { drafts, onSend, onStop }) {
   const send = (input) => { const text = input.value.trim(); if (text) onSend(run.id, text, key); };
   const input = h('input', {
     type: 'text', class: 'reply', value, 'data-key': key, dir: 'auto',
-    placeholder: run.status === 'idle' ? 'Reply to Claude…' : 'Claude is working: your message waits its turn',
+    placeholder: run.status === 'idle' ? t('replyIdle') : t('replyBusy'),
     onclick: (e) => e.stopPropagation(),
     oninput: (e) => drafts.set(key, e.target.value),
     onkeydown: (e) => { e.stopPropagation(); if (e.key === 'Enter' && !e.isComposing) send(e.target); },
   });
   return h('div', { class: 'reply-row' }, input,
-    h('button', { class: 'primary', onclick: (e) => { e.stopPropagation(); send(input); } }, 'Send'),
-    h('button', { class: 'secondary', title: 'End this session', onclick: (e) => { e.stopPropagation(); onStop(run.id); } }, 'End'));
+    h('button', { class: 'primary', onclick: (e) => { e.stopPropagation(); send(input); } }, t('sendBtn')),
+    h('button', { class: 'secondary', title: t('endSession'), onclick: (e) => { e.stopPropagation(); onStop(run.id); } }, t('end')));
 }

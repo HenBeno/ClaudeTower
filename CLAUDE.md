@@ -3,8 +3,8 @@
 Always-on-top widget for macOS and Windows that shows running Claude Code sessions, fed by Claude Code hooks.
 
 Distribution: a standalone Electron app (`npm run dist:mac` / `dist:win` -> `release/installers/`, see `INSTALL.md`). The app binary is the runtime: the collector and every hook run as `<app binary> <script>` with `ELECTRON_RUN_AS_NODE=1`, so users need no Node. On first launch the app asks to connect and reuses the CLI install code (`packages/widget/electron/setup.js`); it starts the collector as a child process and opens at login (`setLoginItemSettings`). The repo CLI + LaunchAgent stays the dev path on macOS.
-- Windows hooks: `shell: "powershell"` (Git Bash may be missing), stdin piped explicitly as UTF-8, `onFailure: "continue"`; built by `packages/cli/src/hook-command.ts`. The permission hook prints ASCII-only JSON (`\uXXXX`) so no code page can garble it.
-- macOS-only features (degrade to nothing on Windows): claude pid via `ps` (liveness then relies on the stale timer), Claude app / Terminal / iTerm focus, tray title count (Windows uses the tooltip).
+- Windows hooks: `shell: "powershell"` (Git Bash may be missing), the hook process is started with redirected stdin/stdout so raw UTF-8 reaches it and its stdout reaches Claude Code (Agent Tower.exe is a GUI binary, and PowerShell's `&` pipeline drops that stdout), `onFailure: "continue"`; built by `packages/cli/src/hook-command.ts`. The permission hook prints ASCII-only JSON (`\uXXXX`) so no code page can garble it.
+- Windows finds the Claude Code pid with one PowerShell CIM walk (cached per session). Claude app / Terminal / iTerm focus stay macOS-only and degrade to nothing on Windows. The tray title count is macOS-only (Windows uses the tooltip).
 
 ## Architecture
 `Claude Code hook -> agent-tower-hook (POST, 300ms) -> agent-tower-collector (127.0.0.1:47821, state + SSE) -> agent-tower-widget`.

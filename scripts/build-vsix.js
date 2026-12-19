@@ -5,7 +5,6 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 
 const pkgDir = path.resolve(__dirname, '../packages/vscode');
 const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
@@ -56,6 +55,85 @@ const outDir = path.resolve(__dirname, '../release');
 fs.mkdirSync(outDir, { recursive: true });
 const out = path.join(outDir, `${pkg.name}-${pkg.version}.vsix`);
 fs.rmSync(out, { force: true });
-execFileSync('/usr/bin/zip', ['-q', '-X', '-r', out, '[Content_Types].xml', 'extension.vsixmanifest', 'extension'], { cwd: stage });
+writeStoredZip(out, stage, ['[Content_Types].xml', 'extension.vsixmanifest', 'extension']);
 fs.rmSync(stage, { recursive: true, force: true });
 console.log(`built ${path.relative(process.cwd(), out)} (${fs.statSync(out).size} bytes)`);
+
+/** CRC-32 of a buffer, as required by the zip local and central headers. */
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (const byte of buf) {
+    crc ^= byte;
+    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function collectZipEntries(root, names) {
+  const entries = [];
+  const walk = (rel) => {
+    const full = path.join(root, rel);
+    if (fs.statSync(full).isDirectory()) {
+      for (const name of fs.readdirSync(full).sort()) walk(path.join(rel, name));
+      return;
+    }
+    entries.push({ name: rel.split(path.sep).join('/'), data: fs.readFileSync(full) });
+  };
+  for (const name of names) walk(name);
+  return entries;
+}
+
+/** Writes a stored (uncompressed) zip. A .vsix is a zip, and this needs no system zip binary. */
+function writeStoredZip(outFile, root, names) {
+  const chunks = [];
+  const centrals = [];
+  let offset = 0;
+  for (const entry of collectZipEntries(root, names)) {
+    const name = Buffer.from(entry.name, 'utf8');
+    const crc = crc32(entry.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(entry.data.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(entry.data.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    chunks.push(local, name, entry.data);
+    centrals.push(central, name);
+    offset += local.length + name.length + entry.data.length;
+  }
+  const centralSize = centrals.reduce((sum, part) => sum + part.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(centrals.length / 2, 8);
+  end.writeUInt16LE(centrals.length / 2, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(0, 20);
+  fs.writeFileSync(outFile, Buffer.concat([...chunks, ...centrals, end]));
+}

@@ -17,13 +17,17 @@ test('posix + app runtime: ELECTRON_RUN_AS_NODE prefix so the app binary acts as
   assert.equal(c.shell, undefined);
 });
 
-test('windows: PowerShell, stdin piped explicitly as UTF-8, quotes doubled, never blocks on failure', () => {
+test('windows: PowerShell starts the hook with redirected stdio, quotes doubled, never blocks on failure', () => {
   const c = hookCommand(WIN_APP, 'C:\\p q\\agent-tower-hook.js', 'win32');
   assert.equal(c.shell, 'powershell');
   assert.equal(c.onFailure, 'continue');
-  assert.match(c.command, /^\$OutputEncoding = \[Console\]::OutputEncoding = \[Text\.UTF8Encoding\]::new\(\$false\); /);
-  assert.ok(c.command.includes(`$env:ELECTRON_RUN_AS_NODE = '1'; `));
-  assert.ok(c.command.endsWith(`[Console]::In.ReadToEnd() | & 'C:\\Users\\O''Neil\\AppData\\Local\\Programs\\agent-tower\\Agent Tower.exe' 'C:\\p q\\agent-tower-hook.js'`));
+  assert.match(c.command, /RedirectStandardOutput = \$true/);
+  assert.match(c.command, /OpenStandardInput\(\)/);
+  assert.ok(c.command.includes("$psi.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'"));
+  assert.ok(c.command.includes("$psi.FileName = 'C:\\Users\\O''Neil\\AppData\\Local\\Programs\\agent-tower\\Agent Tower.exe'"));
+  assert.ok(c.command.includes(`$psi.Arguments = '"C:\\p q\\agent-tower-hook.js"'`));
+  assert.match(c.command, /\$p\.Kill\(\)/);
+  assert.match(c.command, /exit 0$/);
 });
 
 test('windows + node runtime: no ELECTRON_RUN_AS_NODE', () => {

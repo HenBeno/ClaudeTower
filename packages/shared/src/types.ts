@@ -71,6 +71,8 @@ export interface Session {
   hidden: boolean;
   /** True once the title was taken from the first user prompt. */
   titled: boolean;
+  /** True after Stop, StopFailure, Interrupt, or SessionEnd, until the next prompt. Late tool hooks must not reopen the turn. */
+  turnClosed?: boolean;
   endReason?: string;
   eventCount: number;
   /** Short excerpt of Claude's last reply (from Stop), for the "what it finished" line. */
@@ -164,7 +166,7 @@ export interface ApprovalRequest {
   sessionId: string;
   kind: RequestKind;
   toolName: string;
-  /** Short human text, e.g. "Bash: npm test". Never the full tool input. */
+  /** Short human text, e.g. "Running: npm test". Never the full tool input. */
   summary: string;
   questions?: Question[];
   /** Longer text of the action (the shell command), for an expandable view. In memory only. */

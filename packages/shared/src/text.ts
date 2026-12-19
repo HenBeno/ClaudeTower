@@ -29,7 +29,7 @@ export function cleanStoredTitle(title: string): string {
 }
 
 export function basename(path: string): string {
-  const parts = path.split('/').filter(Boolean);
+  const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
 }
 

@@ -61,7 +61,7 @@ test('approving in Claude Code itself clears the request: the tool finishing can
 });
 
 test('the turn ending (or a new prompt, or the session closing) clears everything the session still had pending', async () => {
-  for (const name of ['Stop', 'UserPromptSubmit', 'SessionEnd']) {
+  for (const name of ['Stop', 'Interrupt', 'UserPromptSubmit', 'SessionEnd']) {
     const id = await ask(`else-turn-${name}`, 'Bash');
     await hookEvent(`else-turn-${name}`, name, { prompt: 'x' });
     assert.equal(await statusOf(id), 'cancelled', name);

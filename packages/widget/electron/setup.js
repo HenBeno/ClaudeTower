@@ -4,6 +4,7 @@
 // ELECTRON_RUN_AS_NODE=1, so the user's machine needs no Node. Install/uninstall reuse the CLI code
 // (backup, existing hooks preserved, exact restore), so the two paths can never drift apart.
 const { app, dialog } = require('electron');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -26,9 +27,34 @@ function appEnv() {
   });
 }
 
+function readToken(homeDir) {
+  try { return fs.readFileSync(path.join(homeDir, 'token'), 'utf8').trim(); } catch { return ''; }
+}
+
+function proofsMatch(provided, expected) {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** True only when the listener proves it holds our token. A bare 200 is not enough: an impostor can return that. */
 function healthy(port) {
+  const token = readToken(appEnv().homeDir);
+  if (!token) return Promise.resolve(false);
+  const nonce = crypto.randomBytes(16).toString('hex');
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: HEALTH_TIMEOUT_MS }, (res) => { res.resume(); resolve(res.statusCode === 200); });
+    const req = http.get({ host: '127.0.0.1', port, path: `/health?nonce=${nonce}`, timeout: HEALTH_TIMEOUT_MS }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { if (body.length < 500) body += chunk; });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(body);
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(typeof json.proof === 'string' && proofsMatch(json.proof, expected));
+        } catch { resolve(false); }
+      });
+    });
     req.on('timeout', () => req.destroy());
     req.on('error', () => resolve(false));
   });

@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
@@ -16,11 +17,38 @@ const MIN_NODE_MAJOR = 20;
 const HEALTH_TIMEOUT_MS = 1000;
 const PRIVATE_MODE = 0o600;
 
-function health(port: number): Promise<boolean> {
+function proofsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function health(port: number, token: string | undefined): Promise<boolean> {
+  if (!token) {
+    return new Promise((resolve) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: HEALTH_TIMEOUT_MS }, (res) => {
+        res.resume();
+        resolve(res.statusCode === 200);
+      });
+      req.on('timeout', () => req.destroy());
+      req.on('error', () => resolve(false));
+    });
+  }
+  const nonce = crypto.randomBytes(16).toString('hex');
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: HEALTH_TIMEOUT_MS }, (res) => {
-      res.resume();
-      resolve(res.statusCode === 200);
+    const req = http.get({ host: '127.0.0.1', port, path: `/health?nonce=${nonce}`, timeout: HEALTH_TIMEOUT_MS }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { if (body.length < 500) body += chunk; });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(body) as { proof?: unknown };
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(typeof json.proof === 'string' && proofsMatch(json.proof, expected));
+        } catch {
+          resolve(false);
+        }
+      });
     });
     req.on('timeout', () => req.destroy());
     req.on('error', () => resolve(false));
@@ -32,7 +60,9 @@ function settingsCheck(env: CliEnv): Check {
     const found = installedEvents(parseSettings(readIfExists(env.settingsPath), env.settingsPath));
     const events = new Set(found.map((f) => f.event));
     const missing = HOOK_EVENTS.filter((e) => !events.has(e));
-    const wrongNode = found.filter((f) => !f.command.includes(env.platform === 'win32' ? env.nodePath.replace(/'/g, "''") : env.nodePath));
+    const runtime = env.platform === 'win32' ? env.nodePath.replace(/'/g, "''") : env.nodePath;
+    const appBinary = env.platform === 'win32' ? 'Agent Tower.exe' : 'Agent Tower.app';
+    const wrongNode = found.filter((f) => !f.command.includes(runtime) && !f.command.includes(appBinary));
     if (missing.length > 0) return { name: 'hooks in settings.json', ok: false, detail: `missing: ${missing.join(', ')} (run install)` };
     if (wrongNode.length > 0) return { name: 'hooks in settings.json', ok: false, detail: 'hook uses a different node path than this CLI (run install again)' };
     return { name: 'hooks in settings.json', ok: true, detail: `${events.size} events registered` };
@@ -67,7 +97,9 @@ export async function doctor(env: CliEnv): Promise<Check[]> {
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   const spool = path.join(env.homeDir, 'spool.jsonl');
   const spoolSize = fs.existsSync(spool) ? fs.statSync(spool).size : 0;
-  const reachable = await health(env.port);
+  let token: string | undefined;
+  try { token = fs.readFileSync(path.join(env.homeDir, 'token'), 'utf8').trim() || undefined; } catch { token = undefined; }
+  const reachable = await health(env.port, token);
   return [
     { name: 'runtime', ok: path.isAbsolute(env.nodePath) && (env.runtime.runAsNode || nodeMajor >= MIN_NODE_MAJOR), detail: `${env.nodePath} (node v${process.versions.node})` },
     { name: 'hook script', ok: fs.existsSync(env.hookPath), detail: env.hookPath },

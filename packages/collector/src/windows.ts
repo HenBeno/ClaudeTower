@@ -29,11 +29,26 @@ type Sender = (command: FocusCommand) => void;
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
+function isAbsoluteFolder(folder: string): boolean {
+  return folder.startsWith('/') || /^[A-Za-z]:[\\/]/.test(folder) || folder.startsWith('\\\\') || folder.startsWith('//');
+}
+
+function looksWindows(value: string): boolean {
+  return value.includes('\\') || /^[A-Za-z]:/.test(value) || value.startsWith('\\\\');
+}
+
+/** Comparable folder key: Windows ignores slash style and case. */
+function matchKey(value: string, windows: boolean): string {
+  const unified = windows ? value.replace(/\\/g, '/').toLowerCase() : value;
+  const trimmed = unified.replace(/\/+$/, '');
+  return trimmed || unified;
+}
+
 /** Validates a VS Code window registration. Returns undefined when malformed. */
 export function parseRegistration(raw: unknown): Omit<WindowInfo, 'seenAt'> | undefined {
   if (!isRecord(raw) || typeof raw.windowId !== 'string' || !WINDOW_ID_PATTERN.test(raw.windowId)) return undefined;
   const folders = Array.isArray(raw.folders)
-    ? raw.folders.filter((f): f is string => typeof f === 'string' && f.startsWith('/') && f.length <= MAX_TEXT).slice(0, MAX_FOLDERS)
+    ? raw.folders.filter((f): f is string => typeof f === 'string' && isAbsoluteFolder(f) && f.length <= MAX_TEXT).slice(0, MAX_FOLDERS)
     : [];
   const terminals = Array.isArray(raw.terminals)
     ? raw.terminals
@@ -46,8 +61,10 @@ export function parseRegistration(raw: unknown): Omit<WindowInfo, 'seenAt'> | un
 
 /** True when `cwd` is the folder or inside it. */
 export function folderContains(folder: string, cwd: string): boolean {
-  const base = folder.replace(/\/+$/, '');
-  return cwd === base || cwd.startsWith(`${base}/`);
+  const windows = looksWindows(folder) || looksWindows(cwd);
+  const base = matchKey(folder, windows);
+  const target = matchKey(cwd, windows);
+  return target === base || target.startsWith(`${base}/`);
 }
 
 /** Tracks open VS Code windows (registered by the extension) and routes commands to them. */

@@ -14,8 +14,8 @@
     "configuration": {
       "title": "Agent Tower",
       "properties": {
-        "agentTower.port": { "type": "number", "default": 47821, "description": "Port of the local Agent Tower collector (127.0.0.1)." },
-        "agentTower.home": { "type": "string", "default": "", "description": "Override for ~/.agent-tower (where the access token lives)." }
+        "agentTower.port": { "type": "number", "default": 47821, "scope": "machine", "description": "Port of the local Agent Tower collector (127.0.0.1)." },
+        "agentTower.home": { "type": "string", "default": "", "scope": "machine", "description": "Override for ~/.agent-tower (where the access token lives)." }
       }
     }
   }

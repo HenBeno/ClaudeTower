@@ -1,5 +1,6 @@
 import { h } from './dom.js';
 import { icon } from './icons.js';
+import { t } from './i18n.js';
 
 // "What it finished" + cost facts for a card, and the small formatters shared with the daily view.
 
@@ -32,7 +33,7 @@ export function formatCost(usd) {
 
 export const totalTokens = (u) => (u ? u.input + u.output + u.cacheWrite + u.cacheRead : 0);
 
-const COST_TIP = 'Estimated at Anthropic list prices from the local transcript. Your plan may bill differently.';
+const costTip = () => t('costTip');
 
 function fact(iconName, text, title, cls = '') {
   return h('span', { class: `fact ${cls}`, ...(title ? { title } : {}) }, icon(iconName, 12), h('span', {}, text));
@@ -43,10 +44,10 @@ export function factsLine(s, { finished }) {
   const c = s.counts;
   const u = s.usage;
   const parts = [
-    finished && formatDuration(s.lastEventAt - s.startedAt) ? fact('clock', formatDuration(s.lastEventAt - s.startedAt), 'Session length') : null,
-    c?.approvals ? fact('check', `${c.approvals} approved`, 'Permissions you allowed') : null,
-    c?.denied ? fact('x', `${c.denied} denied`, 'Permissions you denied', 'bad') : null,
-    u && totalTokens(u) ? fact('coin', `${formatTokens(totalTokens(u))} tok${u.costUsd !== undefined ? ` · ~${formatCost(u.costUsd)}` : ''}`, COST_TIP) : null,
+    finished && formatDuration(s.lastEventAt - s.startedAt) ? fact('clock', formatDuration(s.lastEventAt - s.startedAt), t('sessionLength')) : null,
+    c?.approvals ? fact('check', `${c.approvals} ${t('approved')}`, t('youAllowed')) : null,
+    c?.denied ? fact('x', `${c.denied} ${t('deniedCount')}`, t('youDenied'), 'bad') : null,
+    u && totalTokens(u) ? fact('coin', `${formatTokens(totalTokens(u))} tok${u.costUsd !== undefined ? ` · ~${formatCost(u.costUsd)}` : ''}`, costTip()) : null,
   ].filter(Boolean);
   return parts.length ? h('div', { class: 'facts' }, parts) : null;
 }

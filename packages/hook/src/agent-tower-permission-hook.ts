@@ -6,6 +6,7 @@
  * widget. In every other case (collector down, no answer, bad input) it prints nothing and exits 0,
  * which makes Claude Code show its normal permission dialog. Zero dependencies, never writes stderr.
  */
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -65,6 +66,21 @@ function withdrawAndExit(): void {
 }
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(signal, withdrawAndExit);
 
+// Windows can end the parent PowerShell without delivering a signal to this process.
+// If the parent is gone, withdraw so the widget card does not stay open.
+if (process.platform === 'win32') {
+  const parent = process.ppid;
+  const watch = setInterval(() => {
+    try {
+      process.kill(parent, 0);
+    } catch {
+      clearInterval(watch);
+      withdrawAndExit();
+    }
+  }, 400);
+  watch.unref();
+}
+
 process.on('uncaughtException', () => finish());
 process.on('unhandledRejection', () => finish());
 
@@ -76,6 +92,34 @@ function readStdin(): Promise<string> {
     process.stdin.on('data', (chunk: string) => { if (data.length < MAX_STDIN_BYTES) data += chunk; });
     process.stdin.on('end', () => { clearTimeout(timer); resolve(data); });
     process.stdin.on('error', () => { clearTimeout(timer); resolve(''); });
+  });
+}
+
+function proofsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function collectorProves(token: string): Promise<boolean> {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: PORT, path: `/health?nonce=${nonce}`, timeout: CONNECT_TIMEOUT_MS }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { if (text.length < 500) text += chunk; });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(text) as { proof?: unknown };
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(typeof json.proof === 'string' && proofsMatch(json.proof, expected));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+    req.on('error', () => resolve(false));
   });
 }
 
@@ -125,6 +169,23 @@ function editText(input: Json): Json {
   return { ...capText(input), ...(edits ? { edits } : {}) };
 }
 
+/** Claude Code wants each answer as one string. Several selected labels are joined with ", ". */
+function answerText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.every((v) => typeof v === 'string')) return value.join(', ');
+  return undefined;
+}
+
+function answerMap(raw: Json): Json | undefined {
+  const answers: Json = {};
+  for (const [question, value] of Object.entries(raw)) {
+    const text = answerText(value);
+    if (text === undefined) return undefined;
+    answers[question] = text;
+  }
+  return answers;
+}
+
 /** Maps the widget's decision to Claude Code's PermissionRequest output. undefined = let the normal dialog decide. */
 export function buildOutput(toolName: string, toolInput: unknown, decision: unknown): Json | undefined {
   if (!isRecord(decision)) return undefined;
@@ -134,7 +195,9 @@ export function buildOutput(toolName: string, toolInput: unknown, decision: unkn
     return wrap({ behavior: 'deny', message: typeof decision.message === 'string' && decision.message ? decision.message : 'Denied from Agent Tower', interrupt: false });
   }
   if (decision.behavior === 'answer' && isRecord(decision.answers)) {
-    return wrap({ behavior: 'allow', updatedInput: { ...original, answers: decision.answers } });
+    const answers = answerMap(decision.answers);
+    if (!answers) return undefined;
+    return wrap({ behavior: 'allow', updatedInput: { ...original, answers } });
   }
   if (decision.behavior === 'allow') {
     return wrap(NEEDS_UPDATED_INPUT.has(toolName) ? { behavior: 'allow', updatedInput: original } : { behavior: 'allow' });
@@ -156,13 +219,15 @@ async function waitForDecision(id: string, token: string, deadline: number): Pro
 async function run(): Promise<void> {
   if (process.env.AGENT_TOWER_RUNNER) return finish();
   let parsed: unknown;
-  try { parsed = JSON.parse(await readStdin()); } catch { return finish(); }
+  // PowerShell's pipe to a native program prefixes a UTF-8 BOM. JSON.parse rejects it and the hook would exit without answering.
+  try { parsed = JSON.parse((await readStdin()).replace(/^\uFEFF/, '')); } catch { return finish(); }
   if (!isRecord(parsed) || typeof parsed.session_id !== 'string' || typeof parsed.tool_name !== 'string') return finish();
   const toolName = parsed.tool_name;
   if (isAppApprovedTool(toolName)) return finish();
   let token: string;
   try { token = fs.readFileSync(path.join(HOME_DIR, 'token'), 'utf8').trim(); } catch { return finish(); }
   if (!token) return finish();
+  if (!(await collectorProves(token))) return finish();
 
   const deadline = Date.now() + WAIT_MS;
   const created = await send('POST', '/requests', token, CONNECT_TIMEOUT_MS, {

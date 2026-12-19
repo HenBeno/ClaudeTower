@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import * as crypto from 'node:crypto';
 import * as http from 'node:http';
-import { CollectorClient, SseParser, findTerminalForClaude, parseCommand, type FocusCommand } from './lib';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { CollectorClient, SseParser, findTerminalForClaude, parentLookup, parseCommand, resolveHome, type FocusCommand } from './lib';
 
 /** pid -> parent pid, like a tiny process table. */
 const tree = (edges: Record<number, number>) => async (pid: number) => edges[pid];
@@ -43,10 +46,43 @@ test('parseCommand accepts focus commands only', () => {
   assert.equal(parseCommand('nope'), undefined);
 });
 
-test('client sends the token, registers, receives a command and acks it', async () => {
+test('resolveHome ignores a UNC override and falls back to the local data folder', () => {
+  const fallback = process.env.AGENT_TOWER_HOME || path.join(os.homedir(), '.agent-tower');
+  assert.equal(resolveHome('\\\\evil\\share\\agent-tower'), fallback);
+  assert.equal(resolveHome('//evil/share/agent-tower'), fallback);
+  const local = path.join(os.homedir(), 'custom-agent-tower');
+  assert.equal(resolveHome(local), local);
+});
+
+test('client does not send the token when the listener cannot prove it is the collector', async () => {
   const seen: string[] = [];
   const server = http.createServer((req, res) => {
-    seen.push(`${req.method} ${req.url} token=${req.headers['x-agent-tower-token']}`);
+    seen.push(`${req.method} ${req.url} token=${req.headers['x-agent-tower-token'] ?? ''}`);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  const client = new CollectorClient(port, () => 'tok');
+  assert.equal(await client.register({ windowId: 'w1', folders: ['/a'], terminals: [] }), 0);
+  assert.equal(seen.some((line) => line.includes('token=tok')), false);
+  server.closeAllConnections();
+  server.close();
+});
+
+test('client sends the token, registers, receives a command and acks it', async () => {
+  const seen: string[] = [];
+  const token = 'tok';
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url} token=${req.headers['x-agent-tower-token'] ?? ''}`);
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === '/health') {
+      const nonce = url.searchParams.get('nonce') ?? '';
+      const proof = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proof }));
+      return;
+    }
     if (req.url === '/windows/w1/commands') {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ id: 'c1', type: 'focus', claudePid: 7 })}\n\n`);
@@ -75,4 +111,10 @@ test('client sends the token, registers, receives a command and acks it', async 
 test('without a token the client does nothing (status 0)', async () => {
   const client = new CollectorClient(1, () => undefined);
   assert.equal(await client.register({ windowId: 'w', folders: [], terminals: [] }), 0);
+});
+
+test('parent lookup finds this process parent and ignores a missing pid', async () => {
+  const parent = await parentLookup(process.pid);
+  assert.equal(parent, process.ppid);
+  assert.equal(await parentLookup(2_147_483_646), undefined);
 });

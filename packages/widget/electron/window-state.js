@@ -4,6 +4,13 @@ const path = require('node:path');
 
 const DEFAULT_SIZE = { width: 360, height: 560 };
 const MARGIN = 16;
+const FULL_MIN_HEIGHT = 120;
+const FULL_MIN_WIDTH = 180;
+
+/** Strip and mini collapse the window. Those sizes must not be restored as the full board. */
+function usableFullBounds(bounds) {
+  return Boolean(bounds && bounds.width >= FULL_MIN_WIDTH && bounds.height >= FULL_MIN_HEIGHT);
+}
 
 function load(file) {
   try {
@@ -30,9 +37,9 @@ const intersects = (a, b) =>
 /** Saved bounds if still on a connected display; otherwise top-right of the primary display. */
 function initialBounds(file, screen) {
   const saved = load(file);
-  if (saved && screen.getAllDisplays().some((d) => intersects(saved, d.workArea))) return saved;
+  if (usableFullBounds(saved) && screen.getAllDisplays().some((d) => intersects(saved, d.workArea))) return saved;
   const area = screen.getPrimaryDisplay().workArea;
   return { ...DEFAULT_SIZE, x: area.x + area.width - DEFAULT_SIZE.width - MARGIN, y: area.y + MARGIN };
 }
 
-module.exports = { initialBounds, save };
+module.exports = { DEFAULT_SIZE, initialBounds, save, usableFullBounds };

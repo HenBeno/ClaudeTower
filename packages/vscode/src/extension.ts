@@ -1,5 +1,5 @@
 import * as crypto from 'node:crypto';
-import { CollectorClient, findTerminalForClaude, psParentLookup, readToken, resolveHome, type FocusCommand, type TerminalRef } from './lib';
+import { CollectorClient, findTerminalForClaude, parentLookup, readToken, resolveHome, type FocusCommand, type TerminalRef } from './lib';
 
 // Minimal slice of the VS Code API we use (keeps the extension free of @types/vscode).
 interface VsTerminal {
@@ -56,7 +56,7 @@ export function activate(context: ExtensionContext): void {
 
   const onFocus = async (command: FocusCommand): Promise<void> => {
     const refs = await terminalRefs(vscode);
-    const terminal = command.claudePid ? await findTerminalForClaude(refs, command.claudePid, psParentLookup) : undefined;
+    const terminal = command.claudePid ? await findTerminalForClaude(refs, command.claudePid, parentLookup) : undefined;
     terminal?.show(false);
     await client.ack(windowId, command.id, terminal !== undefined);
   };

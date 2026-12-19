@@ -4,7 +4,7 @@ const { app, BrowserWindow, Menu, Tray, dialog, globalShortcut, ipcMain, nativeI
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { initialBounds, save } = require('./window-state');
+const { DEFAULT_SIZE, initialBounds, save, usableFullBounds } = require('./window-state');
 const { OPACITY_CHOICES, loadPrefs, savePrefs } = require('./prefs');
 const setup = require('./setup');
 
@@ -26,8 +26,10 @@ const IDLE_HIDE_MS = 30_000;
 
 let prefs = loadPrefs(prefsFile);
 let idleTimer;
+let lastActivity; // undefined until the page reports, so Hide when idle does not guess
 
 let win;
+let collectorReady = false;
 let tray;
 let rebuildTrayMenu = () => {};
 let trayHasIcon = false; // Electron has no Tray.getImage(), so remember whether the icon file loaded
@@ -49,16 +51,18 @@ let mode = 'full';
 let fullSize;
 
 function applyMode(next) {
-  if (!['full', 'strip', 'mini'].includes(next) || next === mode || !win) return;
+  if (!['full', 'strip', 'mini'].includes(next) || !win) return;
   const b = win.getBounds();
-  if (mode === 'full') fullSize = { width: b.width, height: b.height };
-  const full = fullSize ?? { width: b.width, height: b.height };
+  // The page asks for its saved mode on every load. A collapsed size left from the last run must still expand.
+  if (next === mode && !(next === 'full' && !usableFullBounds(b))) return;
+  if (mode === 'full' && usableFullBounds(b)) fullSize = { width: b.width, height: b.height };
+  const full = usableFullBounds(fullSize) ? fullSize : DEFAULT_SIZE;
   const size = next === 'full' ? full : { width: MODE_SIZES[next].width, height: MODE_SIZES[next].height ?? full.height };
+  mode = next; // before setBounds: the resize handler must not save the collapsed size as the full window
   win.setResizable(true);
   win.setMinimumSize(Math.min(FULL_MIN.width, size.width), Math.min(FULL_MIN.height, size.height));
   win.setBounds({ x: b.x + b.width - size.width, y: b.y, ...size });
   win.setResizable(next !== 'mini');
-  mode = next;
 }
 
 function createWindow() {
@@ -87,7 +91,8 @@ function createWindow() {
   if (IS_MAC) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
 
   const origin = `http://127.0.0.1:${port}`;
-  win.loadURL(`${origin}/ui#token=${readToken()}`);
+  // The token goes to the page only after ensureCollector proved this listener is ours.
+  win.loadURL(collectorReady ? `${origin}/ui#token=${readToken()}` : `${origin}/ui`);
   win.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith(`${origin}/ui`)) event.preventDefault();
   });
@@ -95,7 +100,7 @@ function createWindow() {
   win.once('ready-to-show', () => win.showInactive());
 
   const persist = () => {
-    if (mode !== 'full') return; // remember the full window, not the strip or the bar
+    if (mode !== 'full' || !usableFullBounds(win.getBounds())) return; // remember the full window, not the strip or the bar
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => save(stateFile, win.getBounds()), SAVE_DEBOUNCE_MS);
   };
@@ -106,6 +111,9 @@ function createWindow() {
     event.preventDefault(); // closing hides to the menu bar; it does not quit
     win.hide();
   });
+  // The tray label is built from visibility, so every show/hide path must refresh it.
+  win.on('show', () => { rebuildTrayMenu(); applyIdleHide(); });
+  win.on('hide', () => rebuildTrayMenu());
 }
 
 // macOS: "Template" (+@2x) lets the menu bar tint it for light/dark. Windows: amber, readable on any taskbar.
@@ -127,19 +135,23 @@ function showOrHideFocused() {
 
 const asCount = (n) => (Number.isInteger(n) && n >= 0 ? n : 0);
 
-/** Menu-bar count, and (when "Hide when idle" is on) show the widget when someone waits and hide it after 30s of nothing. */
-function onActivity(raw) {
-  const waiting = asCount(raw?.waiting);
-  const active = asCount(raw?.active);
-  if (tray && trayHasIcon && IS_MAC) tray.setTitle(trayTitleFor(waiting));
-  if (tray && !IS_MAC) tray.setToolTip(waiting > 0 ? `Agent Tower: ${Math.min(waiting, MAX_BADGE)} waiting` : 'Agent Tower');
+/** Show the widget when someone waits; otherwise hide it after 30s of nothing, if that setting is on. */
+function applyIdleHide() {
   clearTimeout(idleTimer);
-  if (!prefs.autoHide) return;
-  if (waiting > 0) {
+  if (!prefs.autoHide || !win || !lastActivity) return;
+  if (lastActivity.waiting > 0) {
     if (!win.isVisible()) win.showInactive();
-  } else if (active === 0) {
+  } else if (lastActivity.active === 0) {
     idleTimer = setTimeout(() => { if (prefs.autoHide) win.hide(); }, IDLE_HIDE_MS);
   }
+}
+
+/** Menu-bar count, and (when "Hide when idle" is on) show the widget when someone waits and hide it after 30s of nothing. */
+function onActivity(raw) {
+  lastActivity = { waiting: asCount(raw?.waiting), active: asCount(raw?.active) };
+  if (tray && trayHasIcon && IS_MAC) tray.setTitle(trayTitleFor(lastActivity.waiting));
+  if (tray && !IS_MAC) tray.setToolTip(lastActivity.waiting > 0 ? `Agent Tower: ${Math.min(lastActivity.waiting, MAX_BADGE)} waiting` : 'Agent Tower');
+  applyIdleHide();
 }
 
 function setPrefs(next) {
@@ -175,7 +187,7 @@ function createTray() {
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: win.isVisible() ? 'Hide widget' : 'Show widget', click: () => { toggleWindow(); rebuild(); } },
-        { label: 'Hide when idle', type: 'checkbox', checked: prefs.autoHide, click: (item) => { setPrefs({ autoHide: item.checked }); rebuild(); } },
+        { label: 'Hide when idle', type: 'checkbox', checked: prefs.autoHide, click: (item) => { setPrefs({ autoHide: item.checked }); applyIdleHide(); rebuild(); } },
         {
           label: 'Opacity',
           submenu: OPACITY_CHOICES.map((value) => ({
@@ -211,7 +223,7 @@ async function firstRunSetup() {
 
 app.whenReady().then(async () => {
   if (DISCONNECT_ONLY) return;
-  await setup.ensureCollector(port); // creates the token the window needs
+  collectorReady = await setup.ensureCollector(port); // creates the token the window needs
   createWindow();
   win.setOpacity(prefs.opacity);
   createTray();

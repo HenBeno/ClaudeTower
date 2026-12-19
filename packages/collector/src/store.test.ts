@@ -22,3 +22,23 @@ test('load repairs titles saved with markup by older versions; clean titles are 
   assert.equal(store.snapshot.sessions.b?.title, 'fix the login bug');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('load repairs a Windows project saved as the full path', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-tower-store-'));
+  const file = path.join(dir, 'state.json');
+  const cwd = 'C:\\Users\\henbe\\AppData\\Local\\Temp\\agent-tower-qa';
+  fs.writeFileSync(file, JSON.stringify({
+    sessions: {
+      untitled: { sessionId: 'untitled', cwd, project: cwd, title: cwd, titled: false, status: 'idle' },
+      titled: { sessionId: 'titled', cwd, project: cwd, title: 'fix the login bug', titled: true, status: 'working' },
+    },
+    events: {},
+  }));
+  const store = new Store(file);
+  store.load();
+  assert.equal(store.snapshot.sessions.untitled?.project, 'agent-tower-qa');
+  assert.equal(store.snapshot.sessions.untitled?.title, 'agent-tower-qa');
+  assert.equal(store.snapshot.sessions.titled?.project, 'agent-tower-qa');
+  assert.equal(store.snapshot.sessions.titled?.title, 'fix the login bug');
+  fs.rmSync(dir, { recursive: true, force: true });
+});

@@ -11,6 +11,7 @@ import { handleRequestRoutes, type RequestDeps } from './request-routes';
 import { RunManager, type RunSpawner } from './runs';
 import { systemOpener } from './focus';
 import { readBody, sendJson } from './http-util';
+import { healthNonce, healthProof } from './identity';
 import type { StatsStore } from './stats-store';
 import type { Store } from './store';
 import { WindowRegistry } from './windows';
@@ -94,7 +95,13 @@ export function createServer(
     const route = url.pathname;
     const method = req.method ?? 'GET';
 
-    if (method === 'GET' && route === '/health') return sendJson(res, 200, { ok: true });
+    if (method === 'GET' && route === '/health') {
+      const rawNonce = url.searchParams.get('nonce');
+      if (rawNonce === null) return sendJson(res, 200, { ok: true });
+      const nonce = healthNonce(rawNonce);
+      if (!nonce) return sendJson(res, 400, { error: 'bad nonce' });
+      return sendJson(res, 200, { ok: true, proof: healthProof(config.token, nonce) });
+    }
     if (method === 'GET' && (route === '/ui' || route.startsWith('/ui/'))) return serveStatic(route, res);
 
     const header = req.headers['x-agent-tower-token'];

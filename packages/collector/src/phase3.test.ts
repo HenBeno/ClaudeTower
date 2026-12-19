@@ -85,7 +85,7 @@ test('two sessions, three requests: allow, deny and an answer each affect only t
   );
 
   const a1 = await pendingBy('npm test');
-  const a2 = await pendingBy('rm -rf build');
+  const a2 = await pendingBy('Running: rm');
   const b = await pendingBy('asks a question');
   assert.equal(a1.sessionId, 'sess-A');
   assert.equal(b.sessionId, 'sess-B');
@@ -106,7 +106,7 @@ test('double click: exactly one decision wins, the other gets 409 already_handle
     fakeSdk('sess-D', async (can) => void (await can('Bash', { command: 'ls' }, { signal: new AbortController().signal }))),
     client(), { runId: 'rD', cwd: '/x', prompt: 'd' }, new AbortController(),
   );
-  const req = await pendingBy('Bash: ls');
+  const req = await pendingBy('Running: ls');
   const both = await Promise.all([
     call('POST', `/requests/${req.id}/decision`, { behavior: 'allow' }),
     call('POST', `/requests/${req.id}/decision`, { behavior: 'allow' }),
@@ -127,7 +127,7 @@ test('stale request: when the session is stopped the request is cancelled and ca
     fakeSdk('sess-S', async (can) => { result = await can('Write', { file_path: '/x/a.ts', content: 'SECRET' }, { signal: abort.signal }); }),
     client(), { runId: 'rS', cwd: '/x', prompt: 's' }, abort,
   );
-  const req = await pendingBy('Write: /x/a.ts');
+  const req = await pendingBy('Writing a.ts');
   // File text appears only in the capped, in-memory diff preview, never in the summary or detail.
   assert.ok(!JSON.stringify({ ...req, diff: undefined }).includes('SECRET'), 'file contents stay out of summary and detail');
   assert.deepEqual(req.diff?.lines, [{ op: 'add', text: 'SECRET' }]);

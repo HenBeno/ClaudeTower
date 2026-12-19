@@ -5,7 +5,8 @@ import type { Session } from '@agent-tower/shared';
 import { detectHost, focusHost, type HostKind } from './host-app';
 import { folderContains, type WindowRegistry } from './windows';
 
-const ACK_TIMEOUT_MS = 1500;
+/** Windows parent lookup starts PowerShell once; 1.5s is too short for that. */
+const ACK_TIMEOUT_MS = process.platform === 'win32' ? 10_000 : 1500;
 const OPEN_BIN = '/usr/bin/open';
 const VSCODE_APP = 'Visual Studio Code';
 
@@ -26,13 +27,40 @@ export interface Opener {
   hostKind(pid: number): Promise<HostKind | undefined>;
 }
 
-/** macOS: `open -a "Visual Studio Code"`. Windows: the `code` CLI that the VS Code installer puts on PATH (code.cmd needs cmd.exe). */
+export interface VsCodeLaunch {
+  bin: string;
+  args: string[];
+}
+
+export interface VsCodeLaunchOpts {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  exists?: (file: string) => boolean;
+}
+
+function windowsCodeExe(env: NodeJS.ProcessEnv, exists: (file: string) => boolean): string | undefined {
+  const roots = [env.LOCALAPPDATA, env.ProgramFiles, env['ProgramFiles(x86)'], env.PROGRAMFILES, env['PROGRAMFILES(X86)']];
+  for (const root of roots) {
+    if (!root) continue;
+    const candidate = path.join(root, root === env.LOCALAPPDATA ? path.join('Programs', 'Microsoft VS Code', 'Code.exe') : path.join('Microsoft VS Code', 'Code.exe'));
+    if (exists(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/** macOS: `open -a`. Windows: Code.exe with the folder as one argument, never cmd.exe or a PATH `code.cmd`. */
+export function vscodeLaunch(folder: string, opts: VsCodeLaunchOpts = {}): VsCodeLaunch | undefined {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'win32') return { bin: OPEN_BIN, args: ['-a', VSCODE_APP, folder] };
+  const bin = windowsCodeExe(opts.env ?? process.env, opts.exists ?? fs.existsSync);
+  return bin ? { bin, args: [folder] } : undefined;
+}
+
 function openInVsCode(folder: string): Promise<void> {
-  const [bin, args] = process.platform === 'win32'
-    ? [process.env.ComSpec || 'cmd.exe', ['/d', '/c', 'code', folder]]
-    : [OPEN_BIN, ['-a', VSCODE_APP, folder]];
+  const launch = vscodeLaunch(folder);
+  if (!launch) return Promise.reject(new Error('VS Code not found'));
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: 5000, windowsHide: true }, (error) => (error ? reject(error) : resolve()));
+    execFile(launch.bin, launch.args, { timeout: 5000, windowsHide: true }, (error) => (error ? reject(error) : resolve()));
   });
 }
 

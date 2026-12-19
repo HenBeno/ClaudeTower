@@ -31,6 +31,13 @@ test('SessionStart creates an idle card with project, pid, color', () => {
   assert.equal(s.progress, undefined);
 });
 
+test('SessionStart uses the Windows folder name as the project', () => {
+  const s = session(run(ev({ hook_event_name: 'SessionStart', cwd: 'C:\\Users\\henbe\\AppData\\Local\\Temp\\agent-tower-qa' })));
+  assert.equal(s.project, 'agent-tower-qa');
+  assert.equal(s.title, 'agent-tower-qa');
+  assert.equal(s.cwd, 'C:\\Users\\henbe\\AppData\\Local\\Temp\\agent-tower-qa');
+});
+
 test('UserPromptSubmit sets title once, truncated to 60, status working, clears pending', () => {
   const long = 'x'.repeat(100);
   const state = run(
@@ -96,6 +103,33 @@ test('malformed TodoWrite input does not invent progress', () => {
   assert.equal(s.progress, undefined);
 });
 
+test('PreToolUse update_plan computes real progress from desktop plan items', () => {
+  const items = [
+    { content: 'one', status: 'completed' },
+    { content: 'two', status: 'pending' },
+    { content: 'three', status: 'pending' },
+  ];
+  const s = session(run(ev({ hook_event_name: 'PreToolUse', tool_name: 'mcp__ccd_turn__update_plan', tool_input: { items } })));
+  assert.deepEqual(s.progress, { done: 1, total: 3 });
+  assert.equal(s.tasks.length, 3);
+  assert.equal(s.tasks[0]?.subject, 'one');
+});
+
+test('malformed update_plan input does not invent progress', () => {
+  const s = session(run(ev({ hook_event_name: 'PreToolUse', tool_name: 'mcp__ccd_turn__update_plan', tool_input: { items: 'nope' } })));
+  assert.equal(s.progress, undefined);
+});
+
+test('a tool event that arrives after Stop leaves the session idle', () => {
+  const state = run(
+    ev({ hook_event_name: 'UserPromptSubmit', prompt: 'write a file' }),
+    ev({ hook_event_name: 'Stop' }),
+    ev({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: 'tower-qa.txt' } }),
+    ev({ hook_event_name: 'PostToolUse', tool_name: 'Write' }),
+  );
+  assert.equal(session(state).status, 'idle');
+});
+
 test('PostToolUse records lastTool and clears matching pending', () => {
   const state = run(
     ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npm test' } }),
@@ -134,7 +168,17 @@ test('Notification permission_prompt keeps richer PermissionRequest pending', ()
     ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'rm -rf x' } }),
     ev({ hook_event_name: 'Notification', notification_type: 'permission_prompt', message: 'generic' }),
   );
-  assert.match(session(state).pending?.text ?? '', /rm -rf x/);
+  const text = session(state).pending?.text ?? '';
+  assert.match(text, /rm/);
+  assert.equal(text.includes('rm -rf x'), false);
+});
+
+test('PermissionRequest pending text does not keep command-line secrets', () => {
+  const command = 'curl -H "Authorization: Bearer SECRET-TOKEN-VALUE" https://example.com/x';
+  const state = run(ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command } }));
+  const text = session(state).pending?.text ?? '';
+  assert.equal(text.includes('SECRET-TOKEN-VALUE'), false);
+  assert.equal(text.includes(command), false);
 });
 
 test('Notification idle_prompt sets needs_input without pending', () => {
@@ -161,7 +205,8 @@ test('PermissionRequest sets pending with tool and command', () => {
   const s = session(run(ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'npx render . -o out.mp4' } })));
   assert.equal(s.status, 'needs_permission');
   assert.equal(s.pending?.tool, 'Bash');
-  assert.equal(s.pending?.text, 'Bash: npx render . -o out.mp4');
+  assert.equal(s.pending?.text, 'Running: render');
+  assert.equal((s.pending?.text ?? '').includes('out.mp4'), false);
 });
 
 test('Stop moves to idle, does not disappear, clears pending', () => {
@@ -172,6 +217,18 @@ test('Stop moves to idle, does not disappear, clears pending', () => {
   const s = session(state);
   assert.equal(s.status, 'idle');
   assert.equal(s.hidden, false);
+});
+
+test('Interrupt after a dialog denial clears the pending permission', () => {
+  const state = run(
+    ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'mkdir qa-shell-dir' } }),
+    ev({ hook_event_name: 'Interrupt', source: 'user', reason: 'permission_denied' }),
+  );
+  const s = session(state);
+  assert.equal(s.status, 'idle');
+  assert.equal(s.pending, undefined);
+  assert.equal(s.turnClosed, true);
+  assert.equal(s.activity, 'Permission denied');
 });
 
 test('StopFailure sets failed with the error type', () => {
@@ -238,6 +295,20 @@ test('liveness: idle or waiting sessions are never marked stale', () => {
   const state = run(ev({ hook_event_name: 'Stop' }, { pid: 999 }));
   const after = applyLiveness(state, clock + STALE_AFTER_MS * 5, () => true);
   assert.equal(after, state);
+});
+
+test('liveness: a waiting session with a live pid stays waiting', () => {
+  const state = run(ev({ hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'ls' } }, { pid: 999 }));
+  const after = applyLiveness(state, clock + STALE_AFTER_MS * 5, () => true);
+  assert.equal(session(after).status, 'needs_permission');
+});
+
+test('liveness: a waiting session with no pid goes stale after silence', () => {
+  const state = run(ev({ hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: {} }));
+  assert.equal(session(state).pid, undefined);
+  const after = applyLiveness(state, clock + STALE_AFTER_MS + 1, () => true);
+  assert.equal(session(after).status, 'stale');
+  assert.equal(session(after).pending, undefined);
 });
 
 test('reducer does not mutate its input and caps the event log at 200', () => {

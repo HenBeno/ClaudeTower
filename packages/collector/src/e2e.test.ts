@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { loadConfig, type CollectorConfig } from './config';
 import { createServer } from './http';
@@ -60,13 +61,16 @@ before(() => {
 });
 
 after(() => {
+  server?.closeAllConnections();
   server?.close();
   store.flush();
   fs.rmSync(home, { recursive: true, force: true });
 });
 
 test('token file has mode 600', () => {
-  assert.equal(fs.statSync(path.join(home, 'token')).mode & 0o777, 0o600);
+  const file = path.join(home, 'token');
+  if (process.platform === 'win32') assert.equal(fs.existsSync(file), true);
+  else assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
 
 test('hook with collector DOWN: exit 0, silent, fast, spools every event', () => {
@@ -105,6 +109,11 @@ test('collector binds to 127.0.0.1 and rejects missing/wrong token and foreign H
   await new Promise<void>((resolve) => server.listen(PORT, '127.0.0.1', resolve));
   assert.equal((server.address() as { address: string }).address, '127.0.0.1');
   assert.equal((await request('GET', '/health')).status, 200);
+  const nonce = 'ab'.repeat(16);
+  const health = JSON.parse((await request('GET', `/health?nonce=${nonce}`)).body) as { ok: boolean; proof?: string };
+  const expected = crypto.createHmac('sha256', config.token).update(nonce).digest('hex');
+  assert.equal(health.ok, true);
+  assert.equal(health.proof, expected);
   assert.equal((await request('GET', '/sessions')).status, 401);
   assert.equal((await request('GET', '/sessions', { token: 'wrong' })).status, 401);
   assert.equal((await request('GET', '/health', { host: 'evil.example.com' })).status, 403);
@@ -122,6 +131,30 @@ test('hook -> collector end to end; payload is sanitized', async () => {
   store.flush();
   const persisted = fs.readFileSync(config.stateFile, 'utf8');
   assert.ok(!persisted.includes('TOP-SECRET'), 'no content/response/message in state.json');
+});
+
+test('update_plan items reach the board as real task counts, without extra fields', async () => {
+  const code = await runHookAsync({
+    session_id: 's-plan', hook_event_name: 'PreToolUse', cwd: '/Users/me/shop',
+    tool_name: 'mcp__ccd_turn__update_plan',
+    tool_input: {
+      intro: 'TOP-SECRET-INTRO',
+      items: [
+        { content: 'one', status: 'completed', secret: 'TOP-SECRET-ITEM' },
+        { content: 'two', status: 'pending' },
+        { content: 'three', status: 'pending' },
+      ],
+    },
+  });
+  assert.equal(code, 0);
+  const list = JSON.parse((await request('GET', '/sessions', { token: config.token })).body) as {
+    sessions: { id: string; progress?: { done: number; total: number } }[];
+  };
+  const plan = list.sessions.find((s) => s.id === 's-plan');
+  assert.deepEqual(plan?.progress, { done: 1, total: 3 });
+  store.flush();
+  const persisted = fs.readFileSync(config.stateFile, 'utf8');
+  assert.ok(!persisted.includes('TOP-SECRET'), 'plan intro and extra item fields stay out of state.json');
 });
 
 test('a hidden session can be brought back (unhide), unknown ids give 404', async () => {

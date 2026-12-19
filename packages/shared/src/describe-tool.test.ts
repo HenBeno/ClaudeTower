@@ -6,13 +6,15 @@ test('Read / Edit / Write use the file basename', () => {
   assert.equal(describeTool('Read', { file_path: '/x/transcript.md' }), 'Reading transcript.md');
   assert.equal(describeTool('Edit', { file_path: '/x/login.feature' }), 'Editing login.feature');
   assert.equal(describeTool('Write', { file_path: '/x/a.ts' }), 'Writing a.ts');
+  assert.equal(describeTool('Read', { file_path: 'C:\\Users\\henbe\\note.txt' }), 'Reading note.txt');
 });
 
-test('Bash command is truncated to 50 chars', () => {
+test('Bash activity keeps the program and subcommand, not the rest of the command line', () => {
   assert.equal(describeTool('Bash', { command: 'npm test' }), 'Running: npm test');
-  const out = describeTool('Bash', { command: 'a'.repeat(200) });
-  assert.equal(out.length, 'Running: '.length + 50);
-  assert.ok(out.endsWith('…'));
+  const secret = 'curl -H "Authorization: Bearer SECRET-TOKEN-VALUE" https://example.com';
+  const out = describeTool('Bash', { command: secret });
+  assert.equal(out, 'Running: curl');
+  assert.ok(!out.includes('SECRET-TOKEN-VALUE'));
 });
 
 test('Grep, Glob, WebFetch, WebSearch', () => {
@@ -25,6 +27,10 @@ test('Grep, Glob, WebFetch, WebSearch', () => {
 test('Task / Agent delegate to the subagent type', () => {
   assert.equal(describeTool('Task', { subagent_type: 'Explore' }), 'Delegating to Explore');
   assert.equal(describeTool('Agent', {}), 'Delegating to a subagent');
+});
+
+test('desktop plan updates say the tasks are being updated', () => {
+  assert.equal(describeTool('mcp__ccd_turn__update_plan', { items: [] }), 'Updating tasks');
 });
 
 test('task tools and MCP tools and default', () => {

@@ -1,3 +1,4 @@
+import { commandLabel } from './command-label';
 import { asRecord, asString, basename, truncate } from './text';
 
 const BASH_MAX_CHARS = 50;
@@ -17,8 +18,8 @@ function describeMcp(name: string): string {
 /** Translates a tool call into a short human-readable activity line. */
 export function describeTool(name: string, rawInput?: unknown): string {
   const input = asRecord(rawInput);
+  if (TASK_TOOLS.has(name) || name === 'mcp__ccd_turn__update_plan') return 'Updating tasks';
   if (name.startsWith('mcp__')) return describeMcp(name);
-  if (TASK_TOOLS.has(name)) return 'Updating tasks';
   switch (name) {
     case 'Read':
       return `Reading ${fileLabel(input)}`;
@@ -30,7 +31,7 @@ export function describeTool(name: string, rawInput?: unknown): string {
       return `Writing ${fileLabel(input)}`;
     case 'Bash': {
       const cmd = asString(input.command);
-      return cmd ? `Running: ${truncate(cmd, BASH_MAX_CHARS)}` : 'Running a command';
+      return cmd ? `Running: ${commandLabel('Bash', input)}` : 'Running a command';
     }
     case 'Grep': {
       const pattern = asString(input.pattern);

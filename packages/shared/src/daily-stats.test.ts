@@ -22,6 +22,7 @@ test('commandLabel keeps program and subcommand only', () => {
   assert.equal(commandLabel('Bash', { command: 'git push origin main --force' }), 'git push');
   assert.equal(commandLabel('Bash', { command: 'API_KEY=abc npm test -- --watch' }), 'npm test');
   assert.equal(commandLabel('Bash', { command: 'sudo /usr/bin/rm -rf /tmp/x' }), 'rm');
+  assert.equal(commandLabel('Bash', { command: 'C:\\Users\\henbe\\bin\\git.exe push origin main' }), 'git.exe push');
   assert.equal(commandLabel('Edit', { file_path: '/a' }), 'Edit');
   assert.equal(commandLabel('mcp__terminal__run_in_terminal', { command: 'x' }), 'run_in_terminal');
   assert.equal(commandLabel('mcp__claude-in-chrome__navigate', {}), 'navigate');

@@ -11,19 +11,37 @@ export function progressFrom(tasks: readonly TaskItem[]): Progress | undefined {
   return { done, total: tasks.length, ...(active ? { label: truncate(active.subject, 40) } : {}) };
 }
 
-/** Parses TodoWrite tool_input.todos into task items. Returns undefined if malformed. */
-export function tasksFromTodoWrite(toolInput: unknown): TaskItem[] | undefined {
-  const todos = asRecord(toolInput).todos;
-  if (!Array.isArray(todos)) return undefined;
-  return todos.map((raw, index) => {
+function tasksFromList(list: unknown, idPrefix: string): TaskItem[] | undefined {
+  if (!Array.isArray(list)) return undefined;
+  return list.map((raw, index) => {
     const todo = asRecord(raw);
     const status = VALID_STATUS.find((s) => s === todo.status) ?? 'pending';
     const subject =
       (status === 'in_progress' ? asString(todo.activeForm) : undefined) ??
       asString(todo.content) ??
       `Task ${index + 1}`;
-    return { id: `todo-${index}`, subject: truncate(subject, 80), status };
+    return { id: `${idPrefix}-${index}`, subject: truncate(subject, 80), status };
   });
+}
+
+/** Parses TodoWrite tool_input.todos into task items. Returns undefined if malformed. */
+export function tasksFromTodoWrite(toolInput: unknown): TaskItem[] | undefined {
+  return tasksFromList(asRecord(toolInput).todos, 'todo');
+}
+
+/** Claude desktop records the visible plan with mcp__ccd_turn__update_plan items, not TodoWrite. */
+export const UPDATE_PLAN_TOOL = 'mcp__ccd_turn__update_plan';
+
+/** Parses update_plan tool_input.items into task items. Returns undefined if malformed. */
+export function tasksFromUpdatePlan(toolInput: unknown): TaskItem[] | undefined {
+  return tasksFromList(asRecord(toolInput).items, 'plan');
+}
+
+/** Real task counts from a tool call, or undefined when the tool did not report a list. */
+export function tasksFromTool(toolName: string | undefined, toolInput: unknown): TaskItem[] | undefined {
+  if (toolName === 'TodoWrite') return tasksFromTodoWrite(toolInput);
+  if (toolName === UPDATE_PLAN_TOOL) return tasksFromUpdatePlan(toolInput);
+  return undefined;
 }
 
 export function addTask(tasks: readonly TaskItem[], id: string, subject: string): TaskItem[] {

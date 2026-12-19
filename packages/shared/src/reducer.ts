@@ -1,6 +1,6 @@
 import { describeTool } from './describe-tool';
-import { addTask, completeTask, progressFrom, tasksFromTodoWrite } from './tasks';
-import { asRecord, asString, basename, colorFor, hasMarkup, titleFromPrompt, truncate } from './text';
+import { addTask, completeTask, progressFrom, tasksFromTool } from './tasks';
+import { basename, colorFor, hasMarkup, titleFromPrompt, truncate } from './text';
 import {
   ACTIVITY_MAX_CHARS,
   LAST_MESSAGE_MAX_CHARS,
@@ -49,10 +49,7 @@ function pendingFor(kind: Pending['kind'], text: string, tool: string | undefine
 }
 
 function describeRequest(p: HookPayload): string {
-  const input = asRecord(p.tool_input);
-  const detail = asString(input.command) ?? asString(input.file_path) ?? asString(input.url);
-  const tool = p.tool_name ?? 'tool';
-  return detail ? `${tool}: ${detail}` : tool;
+  return describeTool(p.tool_name ?? 'tool', p.tool_input);
 }
 
 function clearsPending(session: Session, toolName: string | undefined): boolean {
@@ -67,24 +64,24 @@ function applyEvent(s: Session, env: Envelope): { patch: Patch; summary: string 
   switch (p.hook_event_name) {
     case 'SessionStart':
       return {
-        patch: { status: 'idle', activity: `Session ${p.source ?? 'started'}`, pending: undefined, endReason: undefined, hidden: false },
+        patch: { status: 'idle', activity: `Session ${p.source ?? 'started'}`, pending: undefined, endReason: undefined, hidden: false, turnClosed: false },
         summary: `Session started (${p.source ?? 'startup'})`,
       };
     case 'UserPromptSubmit': {
       const needsTitle = !s.titled || hasMarkup(s.title); // a title saved before tags were stripped gets replaced
       const derived = needsTitle && p.prompt ? titleFromPrompt(p.prompt, TITLE_MAX_CHARS) : '';
       return {
-        patch: { title: derived || s.title, titled: s.titled || derived !== '', status: 'working', activity: 'Thinking', pending: undefined },
+        patch: { title: derived || s.title, titled: s.titled || derived !== '', status: 'working', activity: 'Thinking', pending: undefined, turnClosed: false },
         summary: 'Prompt submitted',
       };
     }
     case 'PreToolUse': {
       const activity = truncate(describeTool(p.tool_name ?? 'tool', p.tool_input), ACTIVITY_MAX_CHARS);
-      const todos = p.tool_name === 'TodoWrite' ? tasksFromTodoWrite(p.tool_input) : undefined;
+      const todos = tasksFromTool(p.tool_name, p.tool_input);
       return {
         patch: {
-          status: 'working',
-          ...(inSubagent ? {} : { activity, lastTool: p.tool_name }),
+          status: stillOpen(s),
+          ...(inSubagent || s.turnClosed ? {} : { activity, lastTool: p.tool_name }),
           ...(todos ? { tasks: todos } : {}),
         },
         summary: activity,
@@ -93,7 +90,7 @@ function applyEvent(s: Session, env: Envelope): { patch: Patch; summary: string 
     case 'PostToolUse':
       return {
         patch: {
-          status: 'working',
+          status: stillOpen(s),
           lastTool: inSubagent ? s.lastTool : p.tool_name,
           ...(clearsPending(s, p.tool_name) ? { pending: undefined } : {}),
         },
@@ -101,7 +98,7 @@ function applyEvent(s: Session, env: Envelope): { patch: Patch; summary: string 
       };
     case 'PostToolUseFailure':
       return {
-        patch: { status: 'working', ...(clearsPending(s, p.tool_name) ? { pending: undefined } : {}) },
+        patch: { status: stillOpen(s), ...(clearsPending(s, p.tool_name) ? { pending: undefined } : {}) },
         summary: `Failed: ${p.tool_name ?? 'tool'}: ${truncate(p.error ?? 'error', 80)}`,
       };
     case 'PermissionDenied':
@@ -117,13 +114,21 @@ function applyEvent(s: Session, env: Envelope): { patch: Patch; summary: string 
       return applyNotification(s, env);
     case 'Stop': {
       const said = p.last_assistant_message ? titleFromPrompt(p.last_assistant_message, LAST_MESSAGE_MAX_CHARS) : '';
-      return { patch: { status: 'idle', activity: 'Turn finished', pending: undefined, ...(said ? { lastMessage: said } : {}) }, summary: 'Turn finished' };
+      return { patch: { status: 'idle', activity: 'Turn finished', pending: undefined, turnClosed: true, ...(said ? { lastMessage: said } : {}) }, summary: 'Turn finished' };
     }
     case 'StopFailure':
       return {
-        patch: { status: 'failed', activity: `Error: ${p.error ?? 'unknown'}`, pending: undefined },
+        patch: { status: 'failed', activity: `Error: ${p.error ?? 'unknown'}`, pending: undefined, turnClosed: true },
         summary: `API error: ${p.error ?? 'unknown'}`,
       };
+    case 'Interrupt': {
+      // A denial in Claude's own dialog ends the turn with Interrupt (reason permission_denied), not Stop.
+      const denied = p.reason === 'permission_denied';
+      return {
+        patch: { status: 'idle', activity: denied ? 'Permission denied' : 'Interrupted', pending: undefined, turnClosed: true },
+        summary: denied ? 'Permission denied' : 'Interrupted',
+      };
+    }
     case 'SubagentStart': {
       const id = p.agent_id ?? `agent-${s.subagents.length}`;
       const rest = s.subagents.filter((a) => a.id !== id);
@@ -144,12 +149,20 @@ function applyEvent(s: Session, env: Envelope): { patch: Patch; summary: string 
         : { patch: {}, summary: 'Task completed' };
     case 'SessionEnd':
       return {
-        patch: { status: 'done', activity: `Session ended (${p.reason ?? 'other'})`, endReason: p.reason ?? 'other', pending: undefined },
+        patch: { status: 'done', activity: `Session ended (${p.reason ?? 'other'})`, endReason: p.reason ?? 'other', pending: undefined, turnClosed: true },
         summary: `Session ended (${p.reason ?? 'other'})`,
       };
     default:
       return { patch: {}, summary: p.hook_event_name };
   }
+}
+
+/** A tool event that arrives after the turn ended must not reopen it. A new prompt sets working again.
+ *  Sessions saved before turnClosed existed still count as closed when Stop left them idle. */
+function stillOpen(s: Session): Session['status'] {
+  if (s.status === 'done' || s.status === 'failed') return s.status;
+  if (s.turnClosed || (s.status === 'idle' && s.activity === 'Turn finished')) return s.status === 'idle' ? 'idle' : s.status;
+  return 'working';
 }
 
 function applyNotification(s: Session, env: Envelope): { patch: Patch; summary: string } {
@@ -254,17 +267,22 @@ export function unhideSession(state: TowerState, id: string): TowerState {
   return { ...state, sessions: { ...state.sessions, [id]: { ...session, hidden: false } } };
 }
 
-/** Liveness sweep: dead pid => done; no event for STALE_AFTER_MS while working => stale. */
+/** Liveness sweep: dead pid => done; no event for STALE_AFTER_MS while working => stale.
+ *  A session with no pid (the Windows hook could not see the process) also goes stale when it
+ *  stays silent, including a permission prompt whose session already ended. */
 export function applyLiveness(state: TowerState, now: number, isAlive: (pid: number) => boolean): TowerState {
   let changed = false;
   const sessions: Record<string, Session> = { ...state.sessions };
   for (const s of Object.values(state.sessions)) {
-    if (s.status === 'done') continue;
+    if (s.status === 'done' || s.status === 'stale') continue;
     if (s.pid !== undefined && !isAlive(s.pid)) {
       sessions[s.id] = { ...s, status: 'done', activity: 'Process closed', endReason: 'process_closed', pending: undefined };
       changed = true;
     } else if (s.status === 'working' && now - s.lastEventAt > STALE_AFTER_MS) {
       sessions[s.id] = { ...s, status: 'stale' };
+      changed = true;
+    } else if (s.pid === undefined && s.status !== 'failed' && now - s.lastEventAt > STALE_AFTER_MS) {
+      sessions[s.id] = { ...s, status: 'stale', pending: undefined };
       changed = true;
     }
   }

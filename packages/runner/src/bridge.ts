@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 
 const SUMMARY_MAX = 200;
@@ -17,11 +18,23 @@ export type WidgetDecision =
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 
-/** Short text for the widget card. Deliberately never includes file contents. */
+/** Short text for the widget card. Deliberately never includes file contents or a full command line. */
 export function summarizeRequest(toolName: string, input: Json): string {
   if (toolName === 'AskUserQuestion') return 'Claude asks a question';
-  const detail = str(input.command) ?? str(input.file_path) ?? str(input.url) ?? str(input.pattern);
-  return (detail ? `${toolName}: ${detail}` : toolName).replace(/\s+/g, ' ').slice(0, SUMMARY_MAX);
+  if (toolName === 'Bash') {
+    const command = str(input.command);
+    if (!command) return 'Running a command';
+    const program = command.trim().split(/\s+/).find((word) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) && !['sudo', 'npx', 'env', 'time', 'nohup', 'command'].includes(word));
+    const base = (program ?? 'shell').split(/[\\/]/).filter(Boolean).pop() ?? 'shell';
+    return `Running: ${base}`.slice(0, SUMMARY_MAX);
+  }
+  const file = str(input.file_path) ?? str(input.notebook_path);
+  if (file && (toolName === 'Edit' || toolName === 'Write' || toolName === 'Read' || toolName === 'MultiEdit')) {
+    const base = file.split(/[\\/]/).filter(Boolean).pop() ?? 'file';
+    const verb = toolName === 'Write' ? 'Writing' : toolName === 'Read' ? 'Reading' : 'Editing';
+    return `${verb} ${base}`.slice(0, SUMMARY_MAX);
+  }
+  return toolName.slice(0, SUMMARY_MAX);
 }
 
 /** Maps the user's widget decision to the SDK's PermissionResult. */
@@ -40,11 +53,39 @@ interface HttpResult {
   json: Json;
 }
 
+function proofsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function collectorProves(port: number, token: string): Promise<boolean> {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: `/health?nonce=${nonce}`, timeout: 1000 }, (res) => {
+      let data = '';
+      res.on('data', (c: Buffer) => { if (data.length < 500) data += c.toString(); });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data) as { proof?: unknown };
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(typeof json.proof === 'string' && proofsMatch(json.proof, expected));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+  });
+}
+
 /** Talks to the collector's request API (loopback + token). */
 export class BrokerClient {
   constructor(private readonly port: number, private readonly token: string) {}
 
-  private call(method: string, path: string, body?: unknown, signal?: AbortSignal, timeoutMs = 5000): Promise<HttpResult> {
+  private async call(method: string, path: string, body?: unknown, signal?: AbortSignal, timeoutMs = 5000): Promise<HttpResult> {
+    if (!(await collectorProves(this.port, this.token))) throw new Error('collector identity check failed');
     return new Promise((resolve, reject) => {
       const req = http.request(
         { host: '127.0.0.1', port: this.port, path, method, timeout: timeoutMs, headers: { 'x-agent-tower-token': this.token, 'content-type': 'application/json' } },

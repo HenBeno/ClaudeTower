@@ -38,6 +38,14 @@ test('a permission that ends without the tool running counts as denied', () => {
   assert.deepEqual(s?.counts, { approvals: 0, denied: 1, waitedMs: 1000 });
 });
 
+test('a dialog denial reported as Interrupt counts as denied', () => {
+  const s = run(
+    at(1000, { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'mkdir qa-shell-dir' } }),
+    at(2500, { hook_event_name: 'Interrupt', reason: 'permission_denied' }),
+  ).sessions[SID];
+  assert.deepEqual(s?.counts, { approvals: 0, denied: 1, waitedMs: 1500 });
+});
+
 test('a question wait adds time but no approval', () => {
   const s = run(
     at(1000, { hook_event_name: 'Notification', notification_type: 'elicitation_dialog', message: 'Which?' }),

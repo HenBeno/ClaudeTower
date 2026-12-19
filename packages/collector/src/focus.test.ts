@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadConfig, type CollectorConfig } from './config';
 import { createServer, defaultDeps } from './http';
-import type { Opener } from './focus';
+import { vscodeLaunch, type Opener } from './focus';
 import { Store } from './store';
 import { WindowRegistry } from './windows';
 
@@ -50,7 +50,13 @@ function fakeExtension(windowId: string, answer: boolean | 'silent') {
       }
     });
   });
-  return { received, close: () => req.destroy() };
+  return {
+    received,
+    close: async () => {
+      req.destroy();
+      await call('DELETE', `/windows/${encodeURIComponent(windowId)}`);
+    },
+  };
 }
 
 const register = (windowId: string, folder: string) => call('POST', '/windows', { windowId, folders: [folder], terminals: [{ name: 'zsh', pid: 100 }] });
@@ -93,7 +99,7 @@ test('three windows: focus goes to the right window and terminal, no new session
   assert.equal(b.received[0]?.claudePid, 4242);
   assert.equal(a.received.length + c.received.length, 0, 'other windows are not disturbed');
   assert.deepEqual(calls, ['front:/work/beta'], 'only brings the window forward; never opens a session');
-  [a, b, c].forEach((x) => x.close());
+  await Promise.all([a, b, c].map((x) => x.close()));
 });
 
 test('without a windowId the window is found by workspace folder', async () => {
@@ -103,7 +109,20 @@ test('without a windowId the window is found by workspace folder', async () => {
   seedSession('s-delta', '/work/delta', { pid: 7 });
   const res = await call('POST', '/sessions/s-delta/focus');
   assert.deepEqual(res.json, { result: 'focused', windowId: 'win-D' });
-  d.close();
+  await d.close();
+});
+
+test('a Windows workspace folder finds the session that lives inside it', async () => {
+  const w = fakeExtension('win-W', true);
+  await sleep(100);
+  const folder = 'C:\\Users\\henbe\\agent-tower-qa';
+  await register('win-W', folder);
+  seedSession('s-win', 'c:/Users/henbe/agent-tower-qa/src', { pid: 8 });
+  const targets = await call('GET', '/targets');
+  assert.equal((targets.json.targets as Record<string, string>)['s-win'], 'vscode');
+  const res = await call('POST', '/sessions/s-win/focus');
+  assert.deepEqual(res.json, { result: 'focused', windowId: 'win-W' });
+  await w.close();
 });
 
 test('terminal was closed: window declines, we offer to open the project and open nothing by ourselves', async () => {
@@ -120,7 +139,7 @@ test('terminal was closed: window declines, we offer to open the project and ope
   const open = await call('POST', '/sessions/s-closed/open-project');
   assert.equal(open.status, 200);
   assert.deepEqual(calls.filter((c) => !c.startsWith('host:')), [`open:${projectDir}`]);
-  e.close();
+  await e.close();
 });
 
 test('no VS Code window: falls back to the app hosting the process (Claude app / Terminal / iTerm)', async () => {
@@ -132,6 +151,8 @@ test('no VS Code window: falls back to the app hosting the process (Claude app /
 });
 
 test('/targets tells where each jump would go: VS Code, the hosting app, or unknown', async () => {
+  const tWin = fakeExtension('win-T', true);
+  await sleep(100);
   await register('win-T', '/work/target');
   seedSession('t-code', '/work/target/sub', { pid: 31 });
   seedSession('t-term', '/elsewhere/a', { pid: HOSTED_PID });
@@ -142,6 +163,7 @@ test('/targets tells where each jump would go: VS Code, the hosting app, or unkn
   assert.equal(res.json.targets['t-term'], 'terminal');
   assert.equal(res.json.targets['t-none'], 'unknown');
   assert.equal(res.json.targets['t-nopid'], 'unknown');
+  await tWin.close();
 });
 
 test('no registered window at all: no_terminal, never throws', async () => {
@@ -157,7 +179,29 @@ test('an extension that never acks times out as no_terminal', async () => {
   seedSession('s-slow', '/work/zeta', { windowId: 'win-F' });
   const res = await call('POST', '/sessions/s-slow/focus');
   assert.equal(res.json.result, 'no_terminal');
-  f.close();
+  await f.close();
+});
+
+test('Windows VS Code launch uses Code.exe and keeps a shell-like folder as one argument', () => {
+  const folder = 'C:\\proj&calc';
+  const launch = vscodeLaunch(folder, {
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local', ProgramFiles: 'C:\\Program Files' },
+    exists: (file: string) => file.endsWith(`${path.sep}Code.exe`) || file.endsWith('/Code.exe') || file.endsWith('\\Code.exe'),
+  });
+  assert.ok(launch);
+  assert.equal(launch.bin.toLowerCase().includes('cmd'), false);
+  assert.match(launch.bin, /Code\.exe$/);
+  assert.deepEqual(launch.args, [folder]);
+});
+
+test('Windows VS Code launch refuses to fall back to cmd when Code.exe is missing', () => {
+  const launch = vscodeLaunch('C:\\proj', {
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' },
+    exists: () => false,
+  });
+  assert.equal(launch, undefined);
 });
 
 test('open-project refuses missing folders; bad input and missing token are rejected', async () => {

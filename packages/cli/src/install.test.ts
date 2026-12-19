@@ -53,13 +53,18 @@ test('install keeps existing hooks, adds every event with the absolute node path
   const found = installedEvents(s);
   assert.equal(found.length, HOOK_EVENTS.length);
   for (const f of found) {
-    assert.ok(f.command.startsWith(`'${process.execPath}'`), 'absolute node path, not bare "node"');
+    const absolute = process.platform === 'win32' ? f.command.includes(process.execPath) : f.command.startsWith(`'${process.execPath}'`);
+    assert.ok(absolute, 'absolute node path, not bare "node"');
     assert.ok(f.command.includes(HOOK_MARKER));
   }
   assert.equal(s.hooks.Stop[0].hooks[0].async, true);
   assert.ok(read(env.settingsPath).includes('    "model"'), 'original 4-space indent kept');
-  assert.ok(fs.existsSync(env.plistPath));
-  assert.match(read(env.plistPath), /<key>KeepAlive<\/key>\s*<true\/>/);
+  if (process.platform === 'darwin') {
+    assert.ok(fs.existsSync(env.plistPath));
+    assert.match(read(env.plistPath), /<key>KeepAlive<\/key>\s*<true\/>/);
+  } else {
+    assert.equal(fs.existsSync(env.plistPath), false, 'Windows starts the collector from the app, not launchd');
+  }
 });
 
 test('install registers the blocking permission hook next to the async board hook, bounded by a timeout', () => {
@@ -72,7 +77,8 @@ test('install registers the blocking permission hook next to the async board hoo
   assert.equal(board?.async, true);
   assert.equal(permission?.async, undefined, 'must be synchronous to return a decision');
   assert.equal(permission?.timeout, 70);
-  assert.ok(permission?.command.startsWith(`'${process.execPath}'`));
+  const permissionPath = process.platform === 'win32' ? permission?.command.includes(process.execPath) : permission?.command.startsWith(`'${process.execPath}'`);
+  assert.ok(permissionPath);
   assert.equal(permissionHookInstalled(settings()), true);
   assert.equal(Object.values(settings().hooks).flat().filter((g: any) => g.hooks.some((h: any) => h.command.includes('permission-hook'))).length, 1, 'only for PermissionRequest');
 });
@@ -147,7 +153,8 @@ test('hook command quotes paths with spaces and single quotes', () => {
 test('uninstall --purge deletes the data directory; backups are private (600)', () => {
   fs.writeFileSync(env.settingsPath, ORIGINAL);
   install(env, false);
-  assert.equal(fs.statSync(env.originalBackupPath).mode & 0o777, 0o600);
+  if (process.platform === 'win32') assert.equal(fs.existsSync(env.originalBackupPath), true);
+  else assert.equal(fs.statSync(env.originalBackupPath).mode & 0o777, 0o600);
   uninstall(env, false, true);
   assert.equal(fs.existsSync(env.homeDir), false);
 });

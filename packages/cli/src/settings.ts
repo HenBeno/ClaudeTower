@@ -16,6 +16,7 @@ export const HOOK_EVENTS = [
   'Notification',
   'Stop',
   'StopFailure',
+  'Interrupt',
   'SubagentStart',
   'SubagentStop',
   'TaskCreated',

@@ -6,7 +6,9 @@ import { chime } from './sound.js';
 import { api, connect } from './stream.js';
 import { dailyView, rangeTotals } from './daily.js';
 import { formatCost } from './summary.js';
+import { t } from './i18n.js';
 import { card, detail, footer, isWaiting, sortSessions, strip } from './view.js';
+import { newSessionForm } from './new-session.js';
 
 const TOKEN_KEY = 'agent-tower-token';
 const MUTE_KEY = 'agent-tower-muted';
@@ -21,13 +23,13 @@ if (fromHash) {
 }
 const token = sessionStorage.getItem(TOKEN_KEY);
 
-const ui = { sessions: [], connected: false, selected: null, events: [], mode: 'full', notices: {}, requests: [], runs: [], flash: {}, footerOpen: {}, targets: {}, diag: null, diagDismissed: new Set(), hiddenRuns: new Set(), stats: null, daily: null, muted: localStorage.getItem(MUTE_KEY) === '1' };
+const ui = { sessions: [], connected: false, selected: null, events: [], mode: 'full', notices: {}, requests: [], runs: [], flash: {}, footerOpen: {}, targets: {}, diag: null, diagDismissed: new Set(), hiddenRuns: new Set(), stats: null, daily: null, muted: localStorage.getItem(MUTE_KEY) === '1', startError: '' };
 const lastStatus = new Map();
 const drafts = new Map();
 const armed = new Set();
 const expanded = new Set();
 const COUNTDOWN_TICK_MS = 1000;
-const ALREADY_HANDLED = { allowed: 'Already allowed', denied: 'Already denied', answered: 'Already answered', cancelled: 'Request was cancelled' };
+const alreadyHandled = (status) => ({ allowed: t('alreadyAllowed'), denied: t('alreadyDenied'), answered: t('alreadyAnswered'), cancelled: t('cancelled') })[status] ?? t('alreadyHandled');
 
 function toggleMute() {
   ui.muted = !ui.muted;
@@ -95,8 +97,8 @@ async function decide(request, decision) {
     drafts.delete(request.id);
   } catch (error) {
     // 409 = someone (or an earlier click) already handled it, or the session was stopped.
-    if (error.status === 409) setFlash(request.sessionId, ALREADY_HANDLED[error.body?.status] ?? 'Already handled');
-    else setFlash(request.sessionId, 'Could not send the decision');
+    if (error.status === 409) setFlash(request.sessionId, alreadyHandled(error.body?.status));
+    else setFlash(request.sessionId, t('sendFailed'));
   }
 }
 
@@ -129,19 +131,21 @@ async function refreshDiagnostics() {
 
 const INSTALL_HINT = 'node packages/cli/dist/index.js install';
 const shell = () => window.agentTowerShell;
+const onWindows = /win/i.test(navigator.platform) || /windows/i.test(navigator.userAgent);
+const COLLECTOR_HINT = onWindows ? 'npm run collector' : 'launchctl kickstart -k gui/$(id -u)/com.agenttower.collector';
 
 /** What is wrong, in order of importance, each with the one thing to do. Inside the app that is a button; in a browser, a command. */
 function problems() {
   const inApp = Boolean(shell()?.connect);
-  const fix = inApp ? { action: 'Connect', onAction: () => shell().connect() } : { run: INSTALL_HINT };
+  const fix = inApp ? { action: t('connect'), onAction: () => shell().connect() } : { run: INSTALL_HINT };
   const list = [];
   if (!ui.connected && ui.everConnected) {
     list.push(inApp
-      ? { id: 'offline', text: 'Agent Tower lost its background service. Quit and reopen Agent Tower.', sticky: true }
-      : { id: 'offline', text: 'Cannot reach the collector.', run: 'launchctl kickstart -k gui/$(id -u)/com.agenttower.collector', sticky: true });
+      ? { id: 'offline', text: t('lostService'), sticky: true }
+      : { id: 'offline', text: t('cannotReach'), run: COLLECTOR_HINT, sticky: true });
   }
-  if (ui.connected && ui.diag && !ui.diag.hooks) list.push({ id: 'hooks', text: "Claude Code isn't connected to Agent Tower yet, so no sessions show up.", ...fix });
-  if (ui.connected && ui.diag && ui.diag.hooks && !ui.diag.permissionHook) list.push({ id: 'perm', text: 'Approving from here is off for terminal sessions.', ...fix });
+  if (ui.connected && ui.diag && !ui.diag.hooks) list.push({ id: 'hooks', text: t('notConnected'), ...fix });
+  if (ui.connected && ui.diag && ui.diag.hooks && !ui.diag.permissionHook) list.push({ id: 'perm', text: t('approvalsOff'), ...fix });
   return list.filter((p) => p.sticky || !ui.diagDismissed.has(p.id));
 }
 
@@ -152,11 +156,31 @@ function diagBanner(p) {
     h('div', { class: 'diag-text' }, p.text, p.run ? h('code', {}, p.run) : null),
     h('div', { class: 'diag-actions' },
       p.action ? h('button', { class: 'primary tone-caution', onclick: p.onAction }, p.action) : null,
-      p.sticky ? null : h('button', { class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: dismiss }, icon('x', 14))));
+      p.sticky ? null : h('button', { class: 'icon-btn', title: t('dismiss'), 'aria-label': t('dismiss'), onclick: dismiss }, icon('x', 14))));
 }
 
 function emptyState(text, sub) {
   return h('div', { class: 'empty' }, logo(40), h('div', { class: 'empty-title' }, text), sub ? h('div', { class: 'empty-sub' }, sub) : null);
+}
+
+async function startSession(cwd, prompt) {
+  const folder = cwd.trim();
+  const task = prompt.trim();
+  if (!folder || !task) {
+    ui.startError = t('startNeedsBoth');
+    render();
+    return;
+  }
+  try {
+    await api(token, '/runs', { method: 'POST', body: JSON.stringify({ cwd: folder, prompt: task }) });
+    drafts.delete('new-cwd');
+    drafts.delete('new-prompt');
+    ui.startError = '';
+    render();
+  } catch {
+    ui.startError = t('startFailed');
+    render();
+  }
 }
 
 async function sendMessage(runId, text, draftKey) {
@@ -166,7 +190,7 @@ async function sendMessage(runId, text, draftKey) {
     drafts.delete(draftKey);
     render();
   } catch (error) {
-    if (run?.sessionId) setFlash(run.sessionId, error.status === 409 ? 'This session has ended' : 'Could not send the message');
+    if (run?.sessionId) setFlash(run.sessionId, error.status === 409 ? t('sessionEnded') : t('messageFailed'));
   }
 }
 
@@ -174,7 +198,7 @@ async function restore(id) {
   try {
     await api(token, `/sessions/${encodeURIComponent(id)}/unhide`, { method: 'POST' });
   } catch {
-    setFlash(id, 'Could not restore');
+    setFlash(id, t('restoreFailed'));
   }
 }
 
@@ -231,7 +255,7 @@ function openDaily(range = 'today') {
 /** Today's estimated cost, which also opens the daily summary. */
 function statsButton() {
   const cost = rangeTotals(ui.stats, 'today').costUsd;
-  const label = cost > 0 ? `Today: about ${formatCost(cost)} at list prices. Open the daily summary` : 'Open the daily summary';
+  const label = cost > 0 ? `${t('todayAbout')} ${formatCost(cost)} ${t('atList')}` : t('openSummary');
   return h('button', { class: 'icon-btn stats-btn full-only', title: label, 'aria-label': label, onclick: () => openDaily() },
     cost > 0 ? h('span', { class: 'cost' }, formatCost(cost)) : icon('chart', 15));
 }
@@ -243,10 +267,10 @@ function headerButton(name, label, onclick, cls = '') {
 }
 
 function modeButtons() {
-  if (ui.mode !== 'full') return [headerButton('maximize', 'Restore the full window', () => setMode('full'))];
+  if (ui.mode !== 'full') return [headerButton('maximize', t('restoreWindow'), () => setMode('full'))];
   return [
-    headerButton('sidebar', 'Compact strip: avatars only', () => setMode('strip')),
-    headerButton('minimize', 'Minimize to a small bar', () => setMode('mini')),
+    headerButton('sidebar', t('stripTip'), () => setMode('strip')),
+    headerButton('minimize', t('miniTip'), () => setMode('mini')),
   ];
 }
 
@@ -257,15 +281,15 @@ function header(visible) {
   const activityKey = `${waiting}/${working + waiting}`;
   if (activityKey !== lastActivity) { lastActivity = activityKey; shell()?.setActivity?.(waiting, working + waiting); }
   return h('header', {},
-    h('span', { class: `dot${ui.connected ? ' on' : ''}`, title: ui.connected ? 'Connected' : 'Offline' }),
+    h('span', { class: `dot${ui.connected ? ' on' : ''}`, title: ui.connected ? t('connected') : t('offline') }),
     h('span', { class: 'title' }, 'Agent Tower'),
-    h('span', { class: 'count', title: `${live} session${live === 1 ? '' : 's'}` }, String(live)),
-    waiting > 0 ? h('span', { class: 'need-pill' }, `${waiting} waiting`) : null,
+    h('span', { class: 'count', title: `${live} ${live === 1 ? t('sessionOne') : t('sessions')}` }, String(live)),
+    waiting > 0 ? h('span', { class: 'need-pill' }, `${waiting} ${t('waiting')}`) : null,
     h('span', { class: 'spacer' }),
     statsButton(),
-    headerButton(ui.muted ? 'volume-off' : 'volume', ui.muted ? 'Sound is off. Turn on' : 'Sound is on. Turn off', toggleMute, 'full-only'),
+    headerButton(ui.muted ? 'volume-off' : 'volume', ui.muted ? t('soundOff') : t('soundOn'), toggleMute, 'full-only'),
     ...modeButtons(),
-    shell() ? headerButton('x', 'Close to the menu bar', () => shell().hide()) : null);
+    shell() ? headerButton('x', t('closeTray'), () => shell().hide()) : null);
 }
 
 function render() {
@@ -300,13 +324,16 @@ function onKey(event) {
   if (event.metaKey || event.ctrlKey || event.altKey || ui.selected) return;
   const target = event.target;
   if (target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
-  const key = event.key.toLowerCase();
-  if (key !== 'y' && key !== 'n') return;
+  // event.key follows the keyboard layout, so a Hebrew layout turns Y/N into other letters.
+  // The physical keys stay KeyY and KeyN on every layout.
+  const allow = event.code === 'KeyY' || event.key.toLowerCase() === 'y';
+  const deny = event.code === 'KeyN' || event.key.toLowerCase() === 'n';
+  if (!allow && !deny) return;
   const visible = sortSessions(ui.sessions.filter((s) => !s.hidden), new Set(ui.requests.filter((r) => r.status === 'pending').map((r) => r.sessionId)));
   const request = topRequest(visible);
   if (!request || request.kind !== 'permission') return;
   event.preventDefault();
-  if (key === 'y') pressAllow(request, { armed, rerender: render, onDecide: decide });
+  if (allow) pressAllow(request, { armed, rerender: render, onDecide: decide });
   else decide(request, { behavior: 'deny' });
 }
 document.addEventListener('keydown', onKey);
@@ -314,7 +341,7 @@ setInterval(() => refreshCountdowns(), COUNTDOWN_TICK_MS);
 
 function draw() {
   if (!token) {
-    app.replaceChildren(h('div', { class: 'empty' }, 'Open this page from the Agent Tower launcher; the access token is missing.'));
+    app.replaceChildren(h('div', { class: 'empty' }, t('missingToken')));
     return;
   }
   const pending = ui.requests.filter((r) => r.status === 'pending');
@@ -325,9 +352,13 @@ function draw() {
   if (ui.mode === 'strip') body = strip(visible, { onOpen: (id) => { setMode('full'); open(id); } });
   else if (ui.daily) body = dailyView(ui.stats, { range: ui.daily, onRange: openDaily, onBack: () => { ui.daily = null; render(); } });
   else if (selected) body = detail(selected, ui.events, { onBack: () => { ui.selected = null; render(); }, onJump: jump, target: ui.targets[selected.id] });
-  else if (visible.length === 0 && !ui.sessions.some((s) => s.hidden)) body = h('main', {}, problems().map(diagBanner), ui.connected ? emptyState('No Claude Code sessions right now', 'Start a session in your terminal and it shows up here.') : emptyState('Connecting…'));
+  else if (visible.length === 0 && !ui.sessions.some((s) => s.hidden)) {
+    const start = ui.diag?.sdk ? newSessionForm({ drafts, error: ui.startError, onStart: startSession }) : null;
+    body = h('main', {}, problems().map(diagBanner), start, ui.connected ? emptyState(t('emptyTitle'), t('emptySub')) : emptyState(t('connecting')));
+  }
   else {
-    const banners = [...problems().map(diagBanner), ...ui.runs.filter((r) => (r.status === 'starting' || r.status === 'failed') && !ui.hiddenRuns.has(r.id)).map((r) => runBanner(r, { onStop: stopRun, onDismiss: dismissRun }))];
+    const start = ui.diag?.sdk ? newSessionForm({ drafts, error: ui.startError, onStart: startSession }) : null;
+    const banners = [...problems().map(diagBanner), start, ...ui.runs.filter((r) => (r.status === 'starting' || r.status === 'failed') && !ui.hiddenRuns.has(r.id)).map((r) => runBanner(r, { onStop: stopRun, onDismiss: dismissRun }))].filter(Boolean);
     const top = topRequest(visible);
     const approval = { drafts, armed, expanded, rerender: render, onDecide: decide, topId: top?.id };
     const cardFor = (s) => card(s, {
@@ -337,7 +368,7 @@ function draw() {
     });
     const live = visible.filter((s) => s.status !== 'done');
     body = h('main', {}, banners,
-      live.length === 0 && visible.length === 0 ? emptyState('No Claude Code sessions right now', 'Start a session in your terminal and it shows up here.') : live.map(cardFor),
+      live.length === 0 && visible.length === 0 ? emptyState(t('emptyTitle'), t('emptySub')) : live.map(cardFor),
       footer({ finished: visible.filter((s) => s.status === 'done'), hidden: ui.sessions.filter((s) => s.hidden), open: ui.footerOpen, onToggle: toggleFooter, onRestore: restore, cardFor }));
   }
   app.replaceChildren(header(visible), body);

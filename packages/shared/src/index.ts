@@ -3,7 +3,7 @@ export * from './reducer';
 export * from './describe-tool';
 export * from './validate';
 export * from './risk';
-export { progressFrom, tasksFromTodoWrite } from './tasks';
+export { progressFrom, tasksFromTodoWrite, tasksFromUpdatePlan, tasksFromTool, UPDATE_PLAN_TOOL } from './tasks';
 export { truncate, basename, colorFor, cleanStoredTitle, hasMarkup, titleFromPrompt } from './text';
 export { classifyCommand } from './command-kind';
 export type { CommandInfo, CommandKind, CommandTone } from './command-kind';

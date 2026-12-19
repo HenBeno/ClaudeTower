@@ -43,8 +43,8 @@ function call(method: string, url: string, body?: unknown): Promise<{ status: nu
   });
 }
 
-async function pendingRequest(sessionId: string): Promise<any> {
-  for (let i = 0; i < 100; i++) {
+async function pendingRequest(sessionId: string, attempts = 100): Promise<any> {
+  for (let i = 0; i < attempts; i++) {
     const list = (await call('GET', '/requests')).json.requests as any[];
     const found = list.find((r) => r.sessionId === sessionId && r.status === 'pending');
     if (found) return found;
@@ -119,6 +119,50 @@ test('AskUserQuestion: the chosen answer goes back as updatedInput with the orig
   assert.deepEqual(out.hookSpecificOutput.decision.updatedInput, { questions, answers: { 'Which DB?': 'Postgres' } });
 });
 
+test('Hebrew answer survives the Windows PowerShell pipe Claude Code uses', { skip: process.platform !== 'win32' }, async () => {
+  const questions = [{ question: 'על איזו פלטפורמה תבדוק ב-Perfecto?', header: 'פלטפורמה', multiSelect: false, options: [{ label: 'אנדרואיד', description: 'אפליקציה' }, { label: 'iOS', description: 'אפליקציה' }] }];
+  const quote = (value: string) => `'${value.replace(/'/g, "''")}'`;
+  const command = [
+    'try {',
+    '$psi = New-Object System.Diagnostics.ProcessStartInfo;',
+    `$psi.FileName = ${quote(process.execPath)};`,
+    `$psi.Arguments = ${quote(`"${HOOK}"`)};`,
+    '$psi.UseShellExecute = $false;',
+    '$psi.RedirectStandardInput = $true;',
+    '$psi.RedirectStandardOutput = $true;',
+    '$psi.RedirectStandardError = $true;',
+    '$psi.CreateNoWindow = $true;',
+    '$p = [Diagnostics.Process]::Start($psi);',
+    '$in = [Console]::OpenStandardInput();',
+    '$ms = New-Object IO.MemoryStream;',
+    '$in.CopyTo($ms);',
+    '$bytes = $ms.ToArray();',
+    '$p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length);',
+    '$p.StandardInput.Close();',
+    '$out = $p.StandardOutput.BaseStream;',
+    '$stdout = [Console]::OpenStandardOutput();',
+    '$buf = New-Object byte[] 4096;',
+    'while (($n = $out.Read($buf, 0, $buf.Length)) -gt 0) { $stdout.Write($buf, 0, $n) };',
+    '$stdout.Flush();',
+    '$p.WaitForExit()',
+    '} catch { } finally { if ($p -and -not $p.HasExited) { $p.Kill() } }; exit 0',
+  ].join(' ');
+  const run = new Promise<HookRun>((resolve) => {
+    const env = { ...process.env, AGENT_TOWER_HOME: home, AGENT_TOWER_PORT: String(PORT) };
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    let stdout = '';
+    child.stdout.on('data', (c: Buffer) => (stdout += c.toString('utf8')));
+    child.on('close', (code) => resolve({ code: code ?? -1, stdout }));
+    child.stdin.end(JSON.stringify(permissionPayload('p-ps', 'AskUserQuestion', { questions })));
+  });
+  const req = await pendingRequest('p-ps', 300);
+  assert.equal(req.questions[0].question, 'על איזו פלטפורמה תבדוק ב-Perfecto?');
+  await call('POST', `/requests/${req.id}/decision`, { behavior: 'answer', answers: { 'על איזו פלטפורמה תבדוק ב-Perfecto?': 'אנדרואיד' } });
+  const { code, stdout } = await run;
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(stdout).hookSpecificOutput.decision.updatedInput.answers, { 'על איזו פלטפורמה תבדוק ב-Perfecto?': 'אנדרואיד' });
+});
+
 test('Hebrew answers are written as ASCII \\u escapes (survive a Windows PowerShell code page) and parse back intact', async () => {
   const questions = [{ question: 'איזה מסד?', header: 'DB', multiSelect: false, options: [{ label: 'כן', description: 'x' }, { label: 'לא', description: 'y' }] }];
   const run = runHook(permissionPayload('p-he', 'AskUserQuestion', { questions }));
@@ -127,6 +171,15 @@ test('Hebrew answers are written as ASCII \\u escapes (survive a Windows PowerSh
   const { stdout } = await run;
   assert.ok(/^[\x00-\x7e]*$/.test(stdout), 'stdout must be pure ASCII');
   assert.deepEqual(JSON.parse(stdout).hookSpecificOutput.decision.updatedInput.answers, { 'איזה מסד?': 'כן' });
+});
+
+test('a multi-select answer is one comma-joined string, which is what Claude Code reads', async () => {
+  const questions = [{ question: 'Which?', header: 'Pick', multiSelect: true, options: [{ label: 'Red', description: 'r' }, { label: 'Blue', description: 'b' }] }];
+  const run = runHook(permissionPayload('p-multi', 'AskUserQuestion', { questions }));
+  const req = await pendingRequest('p-multi');
+  await call('POST', `/requests/${req.id}/decision`, { behavior: 'answer', answers: { 'Which?': ['Red', 'Blue'] } });
+  const answers = JSON.parse((await run).stdout).hookSpecificOutput.decision.updatedInput.answers;
+  assert.deepEqual(answers, { 'Which?': 'Red, Blue' });
 });
 
 test('ExitPlanMode allow carries the original input back (these tools need updatedInput)', async () => {
@@ -183,9 +236,18 @@ test('Claude Code ends the hook (dialog answered in the terminal): the request i
   child.stdin.end(JSON.stringify(permissionPayload('p-term', 'Bash', { command: 'ls' })));
   const req = await pendingRequest('p-term');
   child.kill('SIGTERM');
-  assert.equal(await closed, 0);
-  const list = (await call('GET', '/requests')).json.requests as any[];
-  assert.equal(list.find((r) => r.id === req.id)?.status, 'cancelled');
+  const code = await closed;
+  // Node on Windows terminates the process, so the hook cannot run its signal handler or exit 0.
+  if (process.platform !== 'win32') assert.equal(code, 0);
+  const deadline = Date.now() + 5000;
+  let status = '';
+  while (Date.now() < deadline) {
+    const list = (await call('GET', '/requests')).json.requests as any[];
+    status = list.find((r) => r.id === req.id)?.status ?? '';
+    if (status === 'cancelled') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(status, 'cancelled');
 });
 
 test('the request says what kind of action it is: badge, plain sentence, button verb, tone', async () => {

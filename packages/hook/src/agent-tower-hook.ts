@@ -5,17 +5,21 @@
  * always exit 0, never write anything to stdout or stderr.
  */
 import { execFileSync } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 const POST_TIMEOUT_MS = 300;
+const HEALTH_TIMEOUT_MS = 120;
 const STDIN_TIMEOUT_MS = 500;
 const MAX_STDIN_BYTES = 4 * 1024 * 1024;
 const MAX_SPOOL_BYTES = 5 * 1024 * 1024;
 const PS_TIMEOUT_MS = 100;
+const WIN_PS_TIMEOUT_MS = 8000;
 const MAX_ANCESTORS = 6;
+const WIN_MAX_ANCESTORS = 8;
 const NOT_FOUND = 0;
 
 const HOME_DIR = process.env.AGENT_TOWER_HOME || path.join(os.homedir(), '.agent-tower');
@@ -53,6 +57,13 @@ function sanitizeToolInput(input: unknown): Json | undefined {
     out.todos = input.todos.slice(0, 100).map((t) => {
       const todo = isRecord(t) ? t : {};
       return { content: str(todo.content, 120), status: str(todo.status, 20), activeForm: str(todo.activeForm, 120) };
+    });
+  }
+  // Desktop plan items are the same shape as todos: short subject and status only.
+  if (Array.isArray(input.items)) {
+    out.items = input.items.slice(0, 100).map((t) => {
+      const item = isRecord(t) ? t : {};
+      return { content: str(item.content, 120), status: str(item.status, 20), activeForm: str(item.activeForm, 120) };
     });
   }
   return out;
@@ -102,7 +113,10 @@ function readStdin(): Promise<string> {
 }
 
 function looksLikeClaude(command: string): boolean {
-  return /(^|\/)claude(\s|$)/.test(command) || /claude-code|@anthropic-ai\/claude/.test(command);
+  const normalized = command.replace(/\\/g, '/');
+  // The Claude desktop shell is also named Claude.exe. The session is the Claude Code process under it.
+  if (/\/WindowsApps\/Claude_/i.test(normalized) && !/claude-code/i.test(normalized)) return false;
+  return /(^|[\/\s"])claude(\.exe)?([\s"]|$)/i.test(normalized) || /claude-code|@anthropic-ai\/claude/i.test(normalized);
 }
 
 interface ProcInfo {
@@ -125,11 +139,50 @@ function lookupProcess(pid: number): ProcInfo | undefined {
 }
 
 /**
- * Walks up from the hook to the claude process. Hooks run as `sh -c` under claude,
- * so this is usually 1-2 hops; the result is cached per session by the caller.
+ * One PowerShell CIM walk. Starting PowerShell once per ancestor would blow the hook budget,
+ * and the result is cached per session by the caller.
+ */
+function findClaudePidWindows(): number | undefined {
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = [
+    `$id = ${process.ppid}`,
+    '$rows = @()',
+    `for ($i = 0; $i -lt ${WIN_MAX_ANCESTORS} -and $id -gt 1; $i++) {`,
+    '$p = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$id" -Property ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine',
+    'if (-not $p) { break }',
+    '$rows += [pscustomobject]@{ pid = [int]$p.ProcessId; path = [string]$p.ExecutablePath; cmd = [string]$p.CommandLine; name = [string]$p.Name }',
+    '$id = [int]$p.ParentProcessId',
+    '}',
+    '$rows | ConvertTo-Json -Compress',
+  ].join('; ');
+  try {
+    const out = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      timeout: WIN_PS_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    }).trim();
+    if (!out) return undefined;
+    const parsed: unknown = JSON.parse(out);
+    const rows = Array.isArray(parsed) ? parsed : [parsed];
+    for (const row of rows) {
+      if (!isRecord(row)) continue;
+      const pid = Number(row.pid);
+      const command = `${String(row.path ?? '')} ${String(row.cmd ?? '')} ${String(row.name ?? '')}`;
+      if (Number.isInteger(pid) && pid > 1 && looksLikeClaude(command)) return pid;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Walks up from the hook to the claude process. Hooks run under claude (sh -c on macOS,
+ * PowerShell on Windows), so this is usually a few hops; the result is cached per session.
  */
 function findClaudePid(): number | undefined {
-  if (process.platform === 'win32') return undefined; // no ps; liveness falls back to the stale timer
+  if (process.platform === 'win32') return findClaudePidWindows();
   let pid = process.ppid;
   for (let i = 0; i < MAX_ANCESTORS && pid > 1; i++) {
     const info = lookupProcess(pid);
@@ -176,6 +229,40 @@ function spool(line: string): void {
   }
 }
 
+function proofsMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/** The token is sent only after the listener proves it holds the same token. */
+function collectorProves(token: string): Promise<boolean> {
+  const nonce = crypto.randomBytes(16).toString('hex');
+  return new Promise((resolve) => {
+    const hardStop = setTimeout(() => resolve(false), HEALTH_TIMEOUT_MS);
+    const req = http.get({ host: '127.0.0.1', port: PORT, path: `/health?nonce=${nonce}`, timeout: HEALTH_TIMEOUT_MS }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { if (body.length < 500) body += chunk; });
+      res.on('end', () => {
+        clearTimeout(hardStop);
+        try {
+          const json = JSON.parse(body) as { proof?: unknown };
+          const expected = crypto.createHmac('sha256', token).update(nonce).digest('hex');
+          resolve(typeof json.proof === 'string' && proofsMatch(json.proof, expected));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {
+      clearTimeout(hardStop);
+      resolve(false);
+    });
+  });
+}
+
 function post(body: string, token: string): Promise<boolean> {
   return new Promise((resolve) => {
     const hardStop = setTimeout(() => resolve(false), POST_TIMEOUT_MS);
@@ -209,7 +296,7 @@ async function main(): Promise<void> {
   const input = await readStdin();
   let raw: unknown;
   try {
-    raw = JSON.parse(input);
+    raw = JSON.parse(input.replace(/^\uFEFF/, ''));
   } catch {
     return;
   }
@@ -227,7 +314,7 @@ async function main(): Promise<void> {
   } catch {
     /* collector never started */
   }
-  const sent = token ? await post(line, token) : false;
+  const sent = token && (await collectorProves(token)) ? await post(line, token) : false;
   if (!sent) spool(line);
 }
 

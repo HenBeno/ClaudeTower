@@ -35,7 +35,11 @@ async function createRequest({ req, res, deps }: Ctx): Promise<void> {
   }
   // Hooks send the raw tool input; we derive the short summary (and the questions) here, and never store the input.
   const toolInput = isRecord(v.toolInput) ? v.toolInput : undefined;
-  const summary = typeof v.summary === 'string' ? v.summary : toolInput ? describeTool(v.toolName, toolInput) : undefined;
+  // Prefer the short tool description whenever the input is present, so a summary cannot smuggle a full command.
+  // AskUserQuestion keeps the caller's short prompt: describeTool has no question-specific line.
+  const summary = v.toolName === 'AskUserQuestion' && typeof v.summary === 'string'
+    ? v.summary
+    : toolInput ? describeTool(v.toolName, toolInput) : typeof v.summary === 'string' ? v.summary : undefined;
   if (summary === undefined) return sendJson(res, 400, { error: 'summary or toolInput is required' });
   const rawQuestions = v.questions ?? (v.toolName === 'AskUserQuestion' ? toolInput?.questions : undefined);
   const questions = rawQuestions === undefined ? undefined : parseQuestions(rawQuestions);
@@ -64,10 +68,16 @@ async function requestRoute(ctx: Ctx): Promise<boolean> {
 
   if (method === 'GET' && !match[2]) {
     const waitSeconds = Math.min(Math.max(Number(query.get('wait')) || 0, 0), MAX_WAIT_SECONDS);
+    // The permission hook is the only waiter. If Claude Code ends that hook, the socket drops
+    // and the card must leave the board even when Windows kills the process without a signal handler.
+    if (waitSeconds > 0) {
+      res.on('close', () => {
+        if (!res.writableEnded) deps.broker.cancel(id, Date.now());
+      });
+    }
     const result = await deps.broker.wait(id, waitSeconds * 1000);
     if (!result) return sendJson(res, 404, { error: 'unknown request' }), true;
-    const closed = req.destroyed;
-    if (!closed) sendJson(res, 200, { status: result.request.status, ...(result.decision ? { decision: result.decision } : {}) });
+    if (!res.writableEnded && !req.destroyed) sendJson(res, 200, { status: result.request.status, ...(result.decision ? { decision: result.decision } : {}) });
     return true;
   }
   if (method === 'POST' && match[2] === 'cancel') {

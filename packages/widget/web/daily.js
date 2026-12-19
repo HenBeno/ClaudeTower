@@ -1,5 +1,6 @@
 import { h } from './dom.js';
 import { icon } from './icons.js';
+import { locale, t } from './i18n.js';
 import { formatCost, formatDuration, formatTokens } from './summary.js';
 
 // Daily summary: what your Claude sessions did today (or over the last 7 days), from /stats.
@@ -34,10 +35,10 @@ function tile(label, value, sub, cls = '') {
 
 function commandBars(commands) {
   const top = Object.entries(commands).sort((a, b) => b[1] - a[1]).slice(0, TOP_COMMANDS);
-  if (top.length === 0) return h('div', { class: 'no-tasks' }, 'Nothing approved yet');
+  if (top.length === 0) return h('div', { class: 'no-tasks' }, t('nothingApproved'));
   const max = top[0][1];
   return h('div', { class: 'cmd-bars' }, top.map(([label, n]) =>
-    h('div', { class: 'cmd-bar', title: `${label}: approved ${n} time${n === 1 ? '' : 's'}` },
+    h('div', { class: 'cmd-bar', title: `${label}: ${t('approvedTimes')} ${n}` },
       h('span', { class: 'cmd-name', dir: 'ltr' }, label),
       h('span', { class: 'cmd-track' }, h('i', { style: `width:${Math.max(4, Math.round((n / max) * 100))}%` })),
       h('span', { class: 'cmd-n' }, String(n)))));
@@ -48,27 +49,28 @@ function weekColumns(stats, now = Date.now()) {
   const keys = lastDays(WEEK, now);
   const values = keys.map((k) => stats?.days?.[k]?.approvals ?? 0);
   const max = Math.max(1, ...values);
-  return h('div', { class: 'week', role: 'img', 'aria-label': `Approvals per day: ${values.join(', ')}` },
-    keys.map((k, i) => h('div', { class: `week-col${i === WEEK - 1 ? ' today' : ''}`, title: `${k}: ${values[i]} approved` },
+  const weekday = locale === 'he' ? 'he-IL' : 'en-GB';
+  return h('div', { class: 'week', role: 'img', 'aria-label': `${t('weekApprovals')}: ${values.join(', ')}` },
+    keys.map((k, i) => h('div', { class: `week-col${i === WEEK - 1 ? ' today' : ''}`, title: `${k}: ${values[i]} ${t('approvedTimes')}` },
       h('span', { class: 'week-n' }, values[i] ? String(values[i]) : ''),
       h('span', { class: 'week-bar' }, h('i', { style: `height:${Math.round((values[i] / max) * 100)}%` })),
-      h('span', { class: 'week-day' }, new Date(`${k}T12:00:00`).toLocaleDateString('en-GB', { weekday: 'narrow' })))));
+      h('span', { class: 'week-day' }, new Date(`${k}T12:00:00`).toLocaleDateString(weekday, { weekday: 'narrow' })))));
 }
 
 export function dailyView(stats, { range, onRange, onBack }) {
-  const t = rangeTotals(stats, range);
+  const totals = rangeTotals(stats, range);
   const seg = (key, label) => h('button', { class: `seg${range === key ? ' on' : ''}`, 'aria-pressed': range === key, onclick: () => onRange(key) }, label);
-  const cost = t.costUsd > 0 ? `~${formatCost(t.costUsd)}` : '';
-  return h('div', { class: 'detail daily' },
-    h('div', { class: 'back-bar' }, h('button', { class: 'back', onclick: onBack }, icon('back', 14), 'Back to all sessions')),
+  const cost = totals.costUsd > 0 ? `~${formatCost(totals.costUsd)}` : '';
+  return h('div', { class: 'detail daily', dir: locale === 'he' ? 'rtl' : 'ltr' },
+    h('div', { class: 'back-bar' }, h('button', { class: 'back', onclick: onBack }, icon('back', 14), t('back'))),
     h('div', { class: 'detail-scroll' },
-      h('div', { class: 'daily-head' }, h('h2', {}, range === 'week' ? 'Last 7 days' : 'Today'), h('div', { class: 'segs' }, seg('today', 'Today'), seg('week', '7 days'))),
+      h('div', { class: 'daily-head' }, h('h2', {}, range === 'week' ? t('last7') : t('today')), h('div', { class: 'segs' }, seg('today', t('today')), seg('week', t('week')))),
       h('div', { class: 'tiles' },
-        tile('Sessions', String(t.sessions)),
-        tile('Claude waited for you', t.waitedMs ? formatDuration(t.waitedMs) : '0', 'on permissions and questions', 'lime'),
-        tile('Approved', String(t.approvals), null, 'ok'),
-        tile('Denied', String(t.denied), null, t.denied ? 'bad' : ''),
-        tile('Tokens', formatTokens(t.tokens), cost ? `${cost} at list prices` : 'cost shows for known models', 'wide')),
-      h('h3', {}, 'Most approved commands'), commandBars(t.commands),
-      h('h3', {}, 'Approvals this week'), weekColumns(stats)));
+        tile(t('sessions'), String(totals.sessions)),
+        tile(t('waitedForYou'), totals.waitedMs ? formatDuration(totals.waitedMs) : '0', t('waitedSub'), 'lime'),
+        tile(t('approved'), String(totals.approvals), null, 'ok'),
+        tile(t('deniedCount'), String(totals.denied), null, totals.denied ? 'bad' : ''),
+        tile(t('tokens'), formatTokens(totals.tokens), cost ? `${cost} ${t('atListPrices')}` : t('costUnknown'), 'wide')),
+      h('h3', {}, t('topCommands')), commandBars(totals.commands),
+      h('h3', {}, t('weekApprovals')), weekColumns(stats)));
 }

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import {
   EMPTY_STATE,
   applyLiveness,
+  basename,
   cleanStoredTitle,
   hideSession, unhideSession,
   parseEnvelope,
@@ -15,10 +16,15 @@ import {
 const PERSIST_DEBOUNCE_MS = 500;
 
 /** Titles saved by older versions may still hold markup tags: clean them on load (new objects, input untouched). */
-function repairTitles(sessions: Record<string, Session>): Record<string, Session> {
-  return Object.fromEntries(
-    Object.entries(sessions).map(([id, s]) => [id, typeof s.title === 'string' ? { ...s, title: cleanStoredTitle(s.title) } : s]),
-  );
+function repairSession(session: Session): Session {
+  const project = typeof session.cwd === 'string' && session.cwd ? basename(session.cwd) : session.project;
+  const title = typeof session.title === 'string' ? cleanStoredTitle(session.title) : session.title;
+  const untitledPath = session.titled === false && title === session.project;
+  return { ...session, project, title: untitledPath ? project : title };
+}
+
+function repairSessions(sessions: Record<string, Session>): Record<string, Session> {
+  return Object.fromEntries(Object.entries(sessions).map(([id, s]) => [id, repairSession(s)]));
 }
 const PRIVATE_FILE_MODE = 0o600;
 
@@ -41,7 +47,7 @@ export class Store {
       const raw: unknown = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
       const sessions = (raw as { sessions?: Record<string, Session> }).sessions;
       if (sessions && typeof sessions === 'object') {
-        this.state = { sessions: repairTitles(sessions), events: (raw as TowerState).events ?? {} };
+        this.state = { sessions: repairSessions(sessions), events: (raw as TowerState).events ?? {} };
       }
     } catch {
       /* first run or unreadable: start empty */
